@@ -1,0 +1,1057 @@
+"""
+NEXORA AI - Machine Learning web application (Flask).
+
+Serves a pre-trained scikit-learn model (model.pickle) through a premium,
+single-page dashboard. Everything (backend, HTML, CSS, JavaScript) lives in
+this one file.
+
+Run locally:   python app.py            -> http://localhost:5000
+Production:    gunicorn app:app         (Render provides $PORT)
+
+The model is only ever LOADED. It is never retrained or modified.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import logging
+import math
+import os
+import pickle
+import warnings
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from flask import Flask, Response, jsonify, render_template_string, request, session
+
+# =========================================================================== #
+#  EDIT HERE (optional): human-readable meaning of your model's encoded values
+# =========================================================================== #
+# model.pickle stores only the trained classifier. It does not record what the
+# numeric codes mean, so by default the app shows the exact codes the model was
+# trained on (for example "Code 0"). Fill in the labels below once you know
+# them and the whole app (form, results, history, reports) will use them.
+#
+# Example:
+#   CATEGORY_LABELS = {
+#       "Gender":     {0: "Female", 1: "Male"},
+#       "Region":     {0: "Urban",  1: "Rural"},
+#       "Occupation": {0: "Student", 1: "Salaried", 2: "Business", 3: "Other"},
+#   }
+#   CLASS_LABELS = {0: "Will not buy", 1: "Will buy"}
+#   TARGET_NAME = "Purchase decision"
+APP_NAME = "NEXORA AI"
+TARGET_NAME = "Prediction"          # what the model predicts, e.g. "Purchase decision"
+CLASS_LABELS: dict[int, str] = {}   # meaning of output classes 0 and 1
+CATEGORY_LABELS: dict[str, dict[int, str]] = {"Gender": {}, "Region": {}, "Occupation": {}}
+UNITS = {"Age": "", "Income": ""}   # e.g. {"Age": "years", "Income": "INR / month"}
+# =========================================================================== #
+
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_CANDIDATES = [os.environ.get("MODEL_PATH"), BASE_DIR / "model.pickle", BASE_DIR / "model_1.pickle"]
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("nexora")
+
+# Exact input features, in the exact order the model was trained on.
+FEATURES = ["Age", "Gender", "Region", "Occupation", "Income"]
+NUMERIC = ["Age", "Income"]
+CATEGORICAL = ["Gender", "Region", "Occupation"]
+# Generic sanity limits only (not taken from the dataset).
+HARD_LIMITS = {"Age": (0, 120), "Income": (0, 1_000_000_000)}
+MAX_HISTORY = 20
+
+
+# --------------------------------------------------------------------------- #
+# Model loading (never retrains or modifies the model)
+# --------------------------------------------------------------------------- #
+def _find_model_path() -> Path | None:
+    for cand in MODEL_CANDIDATES:
+        if cand and Path(cand).is_file():
+            return Path(cand)
+    return None
+
+
+def load_model():
+    """Return (model, model_path, error_message)."""
+    path = _find_model_path()
+    if path is None:
+        return None, None, "model.pickle was not found next to app.py."
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with open(path, "rb") as fh:
+                mdl = pickle.load(fh)
+        for w in caught:
+            if "version" in str(w.message).lower():
+                log.warning("Model load warning: %s", str(w.message).splitlines()[0])
+    except Exception as exc:  # corrupt file, missing packages, version problems
+        log.exception("Failed to load model")
+        return None, path, f"model.pickle could not be loaded ({type(exc).__name__}: {exc})."
+
+    if not hasattr(mdl, "predict"):
+        return None, path, f"The loaded object ({type(mdl).__name__}) has no predict() method."
+    names = getattr(mdl, "feature_names_in_", None)
+    if names is not None and list(names) != FEATURES:
+        return None, path, f"Model expects features {list(names)}, but this app is built for {FEATURES}."
+    n_in = getattr(mdl, "n_features_in_", len(FEATURES))
+    if n_in != len(FEATURES):
+        return None, path, f"Model expects {n_in} features, but this app provides {len(FEATURES)}."
+    return mdl, path, None
+
+
+MODEL, MODEL_PATH, MODEL_ERROR = load_model()
+HAS_PROBA = bool(MODEL is not None and hasattr(MODEL, "predict_proba"))
+HAS_SCORE = bool(MODEL is not None and hasattr(MODEL, "decision_function"))
+
+
+# --------------------------------------------------------------------------- #
+# Facts derived from the model itself (nothing invented)
+# --------------------------------------------------------------------------- #
+def _training_rows():
+    """Training rows kept inside the SVC (its support vectors), if available."""
+    sv = getattr(MODEL, "support_vectors_", None)
+    if sv is None:
+        return None
+    if hasattr(sv, "toarray"):
+        sv = sv.toarray()
+    sv = np.asarray(sv, dtype=float)
+    return sv if sv.ndim == 2 and sv.shape[1] == len(FEATURES) else None
+
+
+TRAIN = _training_rows() if MODEL is not None else None
+
+
+def _label(name: str, code: int) -> str:
+    return CATEGORY_LABELS.get(name, {}).get(code) or f"Code {code}"
+
+
+def _class_label(code: int) -> str:
+    return CLASS_LABELS.get(code) or f"Class {code}"
+
+
+def _fmt(v: float):
+    return int(v) if float(v).is_integer() else round(float(v), 2)
+
+
+def build_feature_config() -> list[dict]:
+    feats = []
+    for j, name in enumerate(FEATURES):
+        col = TRAIN[:, j] if TRAIN is not None else None
+        if name in CATEGORICAL:
+            codes = set(int(v) for v in col) if col is not None else set()
+            codes |= set(CATEGORY_LABELS.get(name, {}).keys())
+            codes = sorted(codes)
+            feats.append({
+                "name": name, "label": name, "type": "choice",
+                "options": [{"value": c, "label": _label(name, c)} for c in codes],
+                "default": codes[0] if codes else 0,
+                "hint": "Codes seen in the model's saved training rows."
+                        + ("" if CATEGORY_LABELS.get(name) else " Add labels in app.py (CATEGORY_LABELS)."),
+            })
+        else:
+            lo, hi = (float(col.min()), float(col.max())) if col is not None else (None, None)
+            feats.append({
+                "name": name, "label": name, "type": "number", "unit": UNITS.get(name, ""),
+                "min": HARD_LIMITS[name][0], "max": HARD_LIMITS[name][1], "step": 1,
+                "train_min": _fmt(lo) if lo is not None else None,
+                "train_max": _fmt(hi) if hi is not None else None,
+                "default": _fmt(float(np.median(col))) if col is not None else 0,
+                "hint": (f"Saved training rows range from {_fmt(lo)} to {_fmt(hi)}." if lo is not None else ""),
+            })
+    return feats
+
+
+def compute_sensitivity() -> list[dict] | None:
+    """How far each input can move the decision score across its training range."""
+    if TRAIN is None or not HAS_SCORE:
+        return None
+    try:
+        base = np.median(TRAIN, axis=0)
+        spans = {}
+        for j, name in enumerate(FEATURES):
+            vals = np.unique(TRAIN[:, j]) if name in CATEGORICAL else np.linspace(TRAIN[:, j].min(), TRAIN[:, j].max(), 25)
+            grid = np.tile(base, (len(vals), 1))
+            grid[:, j] = vals
+            scores = np.asarray(MODEL.decision_function(pd.DataFrame(grid, columns=FEATURES)), dtype=float).ravel()
+            spans[name] = float(scores.max() - scores.min())
+        total = sum(spans.values()) or 1.0
+        return [{"name": n, "share": round(spans[n] / total * 100, 1)}
+                for n in sorted(spans, key=spans.get, reverse=True)]
+    except Exception:
+        log.exception("Could not compute feature sensitivity")
+        return None
+
+
+def build_about() -> dict:
+    if MODEL is None:
+        return {}
+    p = MODEL.get_params() if hasattr(MODEL, "get_params") else {}
+    import sklearn
+
+    fit_shape = getattr(MODEL, "shape_fit_", None)
+    n_sv = getattr(MODEL, "n_support_", None)
+    gamma_eff = getattr(MODEL, "_gamma", None)
+    sens = compute_sensitivity()
+    notes = []
+    if sens and sens[0]["share"] >= 90:
+        notes.append(
+            f"{sens[0]['name']} accounts for about {sens[0]['share']:.0f}% of the model's sensitivity. "
+            "Features were not scaled before training, so the other inputs have very little effect on the result."
+        )
+    if fit_shape is not None and fit_shape[0] < 200:
+        notes.append(f"The model was trained on only {fit_shape[0]} rows, so treat its output as a demonstration, not as evidence.")
+    if not HAS_PROBA:
+        notes.append("This model was saved without probability support, so no probabilities are shown. The decision score is not a probability.")
+    notes.append("Predictions are generated by a statistical model and must not be used for real-world decisions.")
+    return {
+        "algorithm": type(MODEL).__name__,
+        "kernel": p.get("kernel"),
+        "C": p.get("C"),
+        "gamma": p.get("gamma"),
+        "gamma_effective": (f"{float(gamma_eff):.3g}" if gamma_eff is not None else None),
+        "classes": [int(c) for c in getattr(MODEL, "classes_", [])],
+        "n_features": len(FEATURES),
+        "features": FEATURES,
+        "training_rows": int(fit_shape[0]) if fit_shape is not None else None,
+        "support_vectors": [int(x) for x in n_sv] if n_sv is not None else None,
+        "probability": HAS_PROBA,
+        "preprocessing": "None is stored in model.pickle. Inputs are passed to the model exactly as entered.",
+        "sklearn_runtime": sklearn.__version__,
+        "sensitivity": sens,
+        "notes": notes,
+    }
+
+
+FEATURE_CONFIG = build_feature_config() if MODEL is not None else []
+ABOUT = build_about() if MODEL is not None else {}
+
+
+def client_config() -> dict:
+    return {
+        "appName": APP_NAME,
+        "targetName": TARGET_NAME,
+        "modelReady": MODEL is not None,
+        "modelError": MODEL_ERROR,
+        "features": FEATURE_CONFIG,
+        "classes": [{"value": c, "label": _class_label(c)} for c in ABOUT.get("classes", [0, 1])],
+        "hasProba": HAS_PROBA,
+        "hasScore": HAS_SCORE,
+        "about": ABOUT,
+        "maxHistory": MAX_HISTORY,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Validation + prediction
+# --------------------------------------------------------------------------- #
+class ValidationError(ValueError):
+    def __init__(self, errors: dict[str, str]):
+        super().__init__("Invalid input")
+        self.errors = errors
+
+
+def parse_inputs(payload) -> dict[str, float]:
+    if not isinstance(payload, dict):
+        raise ValidationError({"_": "Request body must be a JSON object."})
+    cfg = {f["name"]: f for f in FEATURE_CONFIG}
+    errors, values = {}, {}
+    for name in FEATURES:
+        raw = payload.get(name)
+        if raw is None or isinstance(raw, bool) or (isinstance(raw, str) and not raw.strip()):
+            errors[name] = "This field is required."
+            continue
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            errors[name] = "Enter a valid number."
+            continue
+        if not math.isfinite(v):
+            errors[name] = "Enter a finite number."
+            continue
+        if name in CATEGORICAL:
+            allowed = {o["value"] for o in cfg[name]["options"]}
+            if v != int(v) or int(v) not in allowed:
+                errors[name] = f"Choose one of the available options ({sorted(allowed)})."
+                continue
+            v = int(v)
+        else:
+            lo, hi = HARD_LIMITS[name]
+            if not lo <= v <= hi:
+                errors[name] = f"Must be between {lo:,} and {hi:,}."
+                continue
+        values[name] = v
+    if errors:
+        raise ValidationError(errors)
+    return values
+
+
+def range_warnings(values: dict[str, float]) -> list[str]:
+    out = []
+    for f in FEATURE_CONFIG:
+        if f["type"] == "number" and f.get("train_min") is not None:
+            v = values[f["name"]]
+            if v < f["train_min"] or v > f["train_max"]:
+                out.append(f"{f['label']} {_fmt(v)} is outside the range in the model's saved training rows "
+                           f"({f['train_min']} to {f['train_max']}), so the model is extrapolating.")
+    return out
+
+
+def run_model(values: dict[str, float]) -> dict:
+    # DataFrame keeps the exact feature names, order and dtype the model was fitted with.
+    df = pd.DataFrame([[float(values[n]) for n in FEATURES]], columns=FEATURES)
+    pred = int(MODEL.predict(df)[0])
+    result = {"prediction": pred, "label": _class_label(pred)}
+    if HAS_SCORE:
+        result["score"] = round(float(np.asarray(MODEL.decision_function(df)).ravel()[0]), 4)
+    if HAS_PROBA:
+        proba = MODEL.predict_proba(df)[0]
+        result["probabilities"] = [{"class": int(c), "label": _class_label(int(c)), "value": round(float(p), 4)}
+                                   for c, p in zip(MODEL.classes_, proba)]
+    return result
+
+
+def describe_inputs(values: dict[str, float]) -> list[dict]:
+    rows = []
+    for name in FEATURES:
+        v = values[name]
+        if name in CATEGORICAL:
+            shown = f"{_label(name, int(v))} (code {int(v)})" if CATEGORY_LABELS.get(name, {}).get(int(v)) else f"Code {int(v)}"
+        else:
+            unit = UNITS.get(name, "")
+            shown = f"{_fmt(v):,}" + (f" {unit}" if unit else "")
+        rows.append({"name": name, "value": shown})
+    return rows
+
+
+# --------------------------------------------------------------------------- #
+# Session history (signed cookie; compact so it stays well under 4 KB)
+# --------------------------------------------------------------------------- #
+def get_history() -> list[dict]:
+    h = session.get("h", [])
+    return h if isinstance(h, list) else []
+
+
+def entry_view(e: dict) -> dict:
+    values = dict(zip(FEATURES, e["x"]))
+    out = {
+        "id": e["i"], "time": e["t"], "prediction": e["p"], "label": _class_label(e["p"]),
+        "score": e.get("s"), "inputs": describe_inputs(values),
+    }
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Flask app
+# --------------------------------------------------------------------------- #
+app = Flask(__name__)
+_secret = os.environ.get("SECRET_KEY")
+if not _secret:
+    # Stable across gunicorn workers/restarts so sessions keep working. Set SECRET_KEY on Render for stronger security.
+    seed = MODEL_PATH.read_bytes() if MODEL_PATH and MODEL_PATH.exists() else b"nexora"
+    _secret = hashlib.sha256(b"nexora-ai:" + seed).hexdigest()
+    log.warning("SECRET_KEY is not set; using a derived key. Set SECRET_KEY in production.")
+app.config.update(
+    SECRET_KEY=_secret,
+    MAX_CONTENT_LENGTH=16 * 1024,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=bool(os.environ.get("RENDER")),
+    PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 7,
+)
+app.json.sort_keys = False
+if MODEL is None:
+    log.error("Starting without a model: %s", MODEL_ERROR)
+else:
+    log.info("Loaded %s from %s", type(MODEL).__name__, MODEL_PATH)
+
+
+@app.after_request
+def add_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("Referrer-Policy", "same-origin")
+    resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    if request.path.startswith(("/api/", "/report", "/history")):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.errorhandler(ValidationError)
+def on_validation(err: ValidationError):
+    return jsonify(error="Please correct the highlighted fields.", fields=err.errors), 400
+
+
+@app.errorhandler(Exception)
+def on_error(err):
+    from werkzeug.exceptions import HTTPException
+
+    if isinstance(err, HTTPException):
+        return jsonify(error=err.description), err.code
+    log.exception("Unhandled error")
+    return jsonify(error="Something went wrong on the server. Please try again."), 500
+
+
+def require_model():
+    if MODEL is None:
+        return jsonify(error=MODEL_ERROR or "The model is not available."), 503
+    return None
+
+
+@app.get("/")
+def index():
+    return render_template_string(PAGE, cfg=client_config(), app_name=APP_NAME)
+
+
+@app.get("/health")
+def health():
+    if MODEL is None:
+        return jsonify(status="error", detail=MODEL_ERROR), 503
+    return jsonify(status="ok", model=type(MODEL).__name__)
+
+
+@app.post("/api/predict")
+def api_predict():
+    blocked = require_model()
+    if blocked:
+        return blocked
+    values = parse_inputs(request.get_json(silent=True))
+    try:
+        result = run_model(values)
+    except Exception:
+        log.exception("Prediction failed")
+        return jsonify(error="The model could not produce a prediction for these inputs."), 500
+
+    hist = get_history()
+    rid = int(session.get("n", 0)) + 1
+    entry = {"i": rid, "t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "x": [_fmt(values[n]) for n in FEATURES], "p": result["prediction"]}
+    if "score" in result:
+        entry["s"] = result["score"]
+    hist.append(entry)
+    session["h"] = hist[-MAX_HISTORY:]
+    session["n"] = rid
+    session.permanent = True
+
+    return jsonify(
+        id=rid, time=entry["t"], inputs=describe_inputs(values), warnings=range_warnings(values),
+        history_count=len(session["h"]), **result,
+    )
+
+
+@app.get("/api/history")
+def api_history():
+    return jsonify(history=[entry_view(e) for e in reversed(get_history())])
+
+
+@app.post("/api/history/clear")
+def api_history_clear():
+    session.pop("h", None)
+    return jsonify(ok=True)
+
+
+@app.get("/history.csv")
+def history_csv():
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["id", "time_utc", *FEATURES, "predicted_class", "predicted_label", "decision_score"])
+    for e in get_history():
+        w.writerow([e["i"], e["t"], *e["x"], e["p"], _class_label(e["p"]), e.get("s", "")])
+    return Response(buf.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=nexora-ai-history.csv"})
+
+
+@app.get("/report/<int:rid>")
+def report(rid: int):
+    entry = next((e for e in get_history() if e["i"] == rid), None)
+    if entry is None:
+        return jsonify(error="That prediction is no longer in your session history."), 404
+    view = entry_view(entry)
+    html = render_template_string(REPORT, app_name=APP_NAME, target=TARGET_NAME, e=view, about=ABOUT,
+                                  has_score=HAS_SCORE, generated=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+    return Response(html, mimetype="text/html",
+                    headers={"Content-Disposition": f"attachment; filename=nexora-ai-report-{rid}.html"})
+
+
+# --------------------------------------------------------------------------- #
+# Downloadable report (standalone HTML; print to PDF from any browser)
+# --------------------------------------------------------------------------- #
+REPORT = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ app_name }} - Prediction report #{{ e.id }}</title>
+<style>
+body{margin:0;background:#12101C;color:#fff;font-family:Inter,'Segoe UI',system-ui,sans-serif;line-height:1.55}
+.wrap{max-width:760px;margin:0 auto;padding:40px 20px}
+.head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;border-bottom:1px solid rgba(167,139,250,.3);padding-bottom:18px;margin-bottom:24px}
+h1{margin:0;font-size:28px;letter-spacing:.04em}h1 span{color:#A78BFA}
+.sub{color:#D4D0E0;font-size:14px}
+.card{background:#1B1730;border:1px solid rgba(167,139,250,.18);border-radius:16px;padding:22px;margin-bottom:18px}
+.card h2{margin:0 0 12px;font-size:13px;text-transform:uppercase;letter-spacing:.14em;color:#A78BFA}
+.big{font-size:34px;font-weight:800;margin:0}
+table{width:100%;border-collapse:collapse}td{padding:9px 0;border-bottom:1px solid rgba(167,139,250,.14)}td:last-child{text-align:right;font-weight:600}
+tr:last-child td{border-bottom:0}
+.note{font-size:13px;color:#D4D0E0}
+@media print{body{background:#fff;color:#111}.card{background:#fff;border-color:#ccc}.sub,.note{color:#444}h1 span,.card h2{color:#6D28D9}}
+</style></head><body><div class="wrap">
+<div class="head"><div><h1>NEXORA <span>AI</span></h1><div class="sub">Prediction report #{{ e.id }}</div></div>
+<div class="sub">Predicted {{ e.time }}<br>Generated {{ generated }}</div></div>
+<div class="card"><h2>{{ target }}</h2><p class="big">{{ e.label }}</p>
+<div class="sub">Predicted class {{ e.prediction }}{% if has_score and e.score is not none %} &middot; Decision score {{ '%.3f' % e.score }} (not a probability){% endif %}</div></div>
+<div class="card"><h2>Inputs</h2><table>{% for r in e.inputs %}<tr><td>{{ r.name }}</td><td>{{ r.value }}</td></tr>{% endfor %}</table></div>
+<div class="card"><h2>Model</h2><table>
+<tr><td>Algorithm</td><td>{{ about.algorithm }}{% if about.kernel %} ({{ about.kernel }} kernel){% endif %}</td></tr>
+<tr><td>Input features</td><td>{{ about.features|join(', ') }}</td></tr>
+{% if about.training_rows %}<tr><td>Training rows</td><td>{{ about.training_rows }}</td></tr>{% endif %}
+<tr><td>Probabilities</td><td>{{ 'Supported' if about.probability else 'Not supported by this model' }}</td></tr></table></div>
+<p class="note">{% for n in about.notes %}{{ n }} {% endfor %}</p>
+</div></body></html>"""
+
+
+# --------------------------------------------------------------------------- #
+# Web page (HTML + CSS + JavaScript, embedded)
+# --------------------------------------------------------------------------- #
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{{ app_name }} | Machine Learning Prediction Platform</title>
+<meta name="description" content="NEXORA AI is a machine learning prediction platform powered by a trained Support Vector Classifier.">
+<meta name="theme-color" content="#12101C">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%237C3AED'/%3E%3Cpath d='M9 23V9l14 14V9' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Sora:wght@600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#12101C; --surface:#1B1730; --surface-2:#231D3D; --surface-3:#2D2650;
+  --primary:#7C3AED; --primary-2:#9255F5; --secondary:#A78BFA; --accent:#C4B5FD;
+  --text:#FFFFFF; --muted:#D4D0E0; --faint:#A59FBA;
+  --border:rgba(167,139,250,.16); --border-strong:rgba(196,181,253,.38);
+  --danger:#FF7A90; --warn:#F5C26B;
+  --radius:20px; --shadow:0 22px 46px -22px rgba(0,0,0,.8),0 2px 6px rgba(0,0,0,.3);
+  --glow:0 0 0 1px rgba(167,139,250,.28),0 14px 38px -12px rgba(124,58,237,.65);
+  --font:'Inter',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif; --display:'Sora','Inter',system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--font);line-height:1.6;-webkit-font-smoothing:antialiased;
+  background-image:radial-gradient(900px 540px at 88% -6%,rgba(124,58,237,.30),transparent 62%),radial-gradient(760px 520px at -8% 38%,rgba(167,139,250,.12),transparent 60%);background-repeat:no-repeat}
+button,input{font:inherit;color:inherit}
+a{color:var(--secondary)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+[hidden]{display:none!important}
+svg.i{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.wrap{max-width:1180px;margin:0 auto;padding:0 22px}
+section{scroll-margin-top:84px}
+
+/* header */
+header.top{position:sticky;top:0;z-index:50;background:rgba(18,16,28,.78);backdrop-filter:blur(14px);border-bottom:1px solid var(--border)}
+.bar{display:flex;align-items:center;gap:20px;height:70px}
+.brand{display:flex;align-items:center;gap:12px;text-decoration:none;color:#fff}
+.logo{width:42px;height:42px;border-radius:13px;background:linear-gradient(135deg,var(--primary),var(--secondary));display:grid;place-items:center;box-shadow:var(--glow)}
+.logo svg{width:22px;height:22px;fill:none;stroke:#fff;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+.brand b{font-family:var(--display);font-size:19px;letter-spacing:.07em;display:block;line-height:1.1}
+.brand b span{color:var(--secondary)}
+.brand small{display:block;color:var(--faint);font-size:11.5px;letter-spacing:.03em}
+nav.menu{display:flex;gap:4px;margin-left:auto;align-items:center}
+nav.menu a{color:var(--muted);text-decoration:none;font-weight:600;font-size:14.5px;padding:9px 15px;border-radius:999px;transition:.18s}
+nav.menu a:hover{background:rgba(167,139,250,.12);color:#fff}
+nav.menu a.active{background:rgba(124,58,237,.28);color:#fff}
+.burger{display:none;margin-left:auto;width:44px;height:44px;border-radius:12px;border:1px solid var(--border);background:var(--surface);cursor:pointer;place-items:center}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;border:0;cursor:pointer;border-radius:14px;padding:14px 24px;font-weight:700;font-size:15px;transition:.2s;text-decoration:none;color:#fff}
+.btn.primary{background:linear-gradient(135deg,var(--primary),var(--primary-2));box-shadow:0 16px 32px -14px rgba(124,58,237,1)}
+.btn.primary:hover{transform:translateY(-2px);box-shadow:0 20px 38px -14px rgba(124,58,237,1)}
+.btn.primary:active{transform:none}
+.btn.ghost{background:rgba(167,139,250,.1);border:1px solid var(--border-strong)}
+.btn.ghost:hover{background:rgba(167,139,250,.2);transform:translateY(-1px)}
+.btn.danger{background:rgba(255,122,144,.1);border:1px solid rgba(255,122,144,.4);color:var(--danger)}
+.btn.danger:hover{background:rgba(255,122,144,.2)}
+.btn.sm{padding:10px 16px;font-size:14px}
+.btn[disabled]{opacity:.55;cursor:not-allowed;transform:none}
+.spin{width:18px;height:18px;border-radius:50%;border:2.5px solid rgba(255,255,255,.35);border-top-color:#fff;animation:sp .7s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+
+/* hero */
+.hero{padding:56px 0 30px}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:40px;align-items:center}
+.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);padding:7px 15px;border-radius:999px;border:1px solid var(--border-strong);background:rgba(124,58,237,.16)}
+.hero h1{font-family:var(--display);font-size:clamp(36px,5.6vw,66px);line-height:1.03;margin:20px 0 16px;letter-spacing:-.025em}
+.grad{background:linear-gradient(90deg,#fff 0%,var(--accent) 45%,var(--secondary) 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{color:var(--muted);font-size:clamp(16px,1.5vw,19px);max-width:54ch;margin:0}
+.cta{display:flex;gap:12px;flex-wrap:wrap;margin-top:30px}
+.trust{display:flex;gap:10px 22px;flex-wrap:wrap;margin-top:28px;color:var(--faint);font-size:13.5px;font-weight:500}
+.trust span{display:inline-flex;align-items:center;gap:8px}.trust svg{color:var(--accent);width:18px;height:18px}
+.art{position:relative}
+.art svg{width:100%;height:auto;display:block;filter:drop-shadow(0 30px 50px rgba(0,0,0,.55))}
+.art .pulse{animation:pulse 3.4s ease-in-out infinite}
+@keyframes pulse{0%,100%{opacity:.5}50%{opacity:1}}
+.art .float{animation:floaty 6s ease-in-out infinite}
+@keyframes floaty{0%,100%{transform:translateY(0)}50%{transform:translateY(-9px)}}
+
+/* feature strip */
+.strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin:34px 0 10px}
+.card{background:linear-gradient(180deg,var(--surface),#171329);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow)}
+.pad{padding:26px}
+.fcard{padding:22px;display:flex;gap:16px;align-items:flex-start;transition:.22s}
+.fcard:hover{transform:translateY(-4px);border-color:var(--border-strong)}
+.fcard .pic{width:64px;height:64px;flex:none;border-radius:18px;background:linear-gradient(135deg,rgba(124,58,237,.4),rgba(196,181,253,.12));display:grid;place-items:center;border:1px solid var(--border-strong)}
+.fcard .pic svg{width:34px;height:34px;fill:none;stroke:var(--accent);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.fcard h3{margin:0 0 4px;font-size:16px;font-family:var(--display)}.fcard p{margin:0;color:var(--faint);font-size:14px}
+
+/* sections */
+.sec{padding:48px 0 10px}
+.sec-head{margin-bottom:22px}
+.sec-head h2{font-family:var(--display);font-size:clamp(26px,3.4vw,36px);margin:12px 0 6px;letter-spacing:-.015em}
+.sec-head p{margin:0;color:var(--muted);max-width:62ch}
+.banner{display:flex;gap:12px;align-items:flex-start;padding:14px 16px;border-radius:14px;margin:18px 0;font-size:14px;border:1px solid}
+.banner.err{background:rgba(255,122,144,.1);border-color:rgba(255,122,144,.4);color:#ffd0d8}
+
+/* predict */
+.predict-grid{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:22px;align-items:start}
+.form-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:22px}
+.form-head h3{margin:0;font-family:var(--display);font-size:20px}.form-head p{margin:4px 0 0;color:var(--faint);font-size:14px}
+.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+.field.wide{grid-column:1/-1}
+.field label,.field .lbl{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-weight:600;font-size:14px;margin-bottom:8px}
+.field label em,.field .lbl em{font-style:normal;color:var(--faint);font-size:12px;font-weight:500}
+.input{position:relative}
+.input input{width:100%;padding:15px 16px;border-radius:14px;border:1px solid var(--border);background:rgba(18,16,28,.75);font-size:16px;font-weight:600;transition:.18s;-moz-appearance:textfield}
+.input input::-webkit-inner-spin-button,.input input::-webkit-outer-spin-button{-webkit-appearance:none}
+.input input:hover{border-color:var(--border-strong)}
+.input input:focus{outline:none;border-color:var(--secondary);box-shadow:0 0 0 4px rgba(167,139,250,.2)}
+.input input.bad{border-color:var(--danger);box-shadow:0 0 0 4px rgba(255,122,144,.12)}
+.input .unit{position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--faint);font-size:12.5px;pointer-events:none}
+.hint{font-size:12.5px;color:var(--faint);margin:7px 0 0}
+.err-msg{font-size:12.5px;color:var(--danger);margin:6px 0 0}
+.options{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
+.opt{position:relative}
+.field label.opt{display:block;margin:0;font-size:inherit;font-weight:inherit}
+.opt input{position:absolute;opacity:0;inset:0;cursor:pointer;margin:0}
+.opt span{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:12px 10px;border-radius:14px;border:1px solid var(--border);background:rgba(18,16,28,.75);font-weight:600;font-size:14px;text-align:center;transition:.18s;min-height:50px}
+.opt span small{font-weight:500;color:var(--faint);font-size:11px}
+.opt:hover span{border-color:var(--border-strong);transform:translateY(-1px)}
+.opt input:checked+span{background:linear-gradient(135deg,rgba(124,58,237,.6),rgba(167,139,250,.28));border-color:var(--secondary);box-shadow:var(--glow)}
+.opt input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
+.form-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:28px}
+.form-actions .btn.primary{flex:1;min-width:190px}
+.result{position:sticky;top:90px;min-height:430px;display:flex;flex-direction:column}
+.empty{margin:auto;text-align:center;padding:26px 8px;color:var(--faint);font-size:14px}
+.empty svg{width:170px;height:auto;margin-bottom:8px}
+.empty b{display:block;color:#fff;font-family:var(--display);font-size:18px;margin-bottom:4px}
+.res-top{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
+.res-label{font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--accent);font-weight:700}
+.chip{display:inline-flex;align-items:center;padding:6px 13px;border-radius:999px;background:rgba(167,139,250,.12);border:1px solid var(--border);color:var(--accent);font-size:12.5px;font-weight:700}
+.verdict{border-radius:20px;padding:24px;background:linear-gradient(135deg,rgba(124,58,237,.62),rgba(167,139,250,.2));border:1px solid var(--border-strong);box-shadow:var(--glow);animation:pop .5s cubic-bezier(.2,.9,.3,1.2)}
+.verdict.c0{background:linear-gradient(135deg,rgba(167,139,250,.24),rgba(27,23,48,.5))}
+@keyframes pop{from{opacity:0;transform:scale(.94)}to{opacity:1;transform:none}}
+.verdict .big{font-family:var(--display);font-size:clamp(28px,3.4vw,40px);font-weight:700;line-height:1.1;margin:6px 0 4px;word-break:break-word}
+.verdict .meta{color:var(--muted);font-size:13.5px}
+.meter{margin:22px 0 4px}
+.meter-bar{position:relative;height:12px;border-radius:999px;background:linear-gradient(90deg,rgba(196,181,253,.35),var(--primary))}
+.meter-bar::after{content:"";position:absolute;left:50%;top:-4px;bottom:-4px;width:2px;background:rgba(255,255,255,.55)}
+.meter-knob{position:absolute;top:50%;width:22px;height:22px;border-radius:50%;background:#fff;border:4px solid var(--primary);transform:translate(-50%,-50%);box-shadow:0 4px 14px rgba(0,0,0,.55);transition:left .7s cubic-bezier(.2,.8,.2,1);z-index:2}
+.meter-ends{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:11px;gap:10px}
+.meter-ends span:last-child{text-align:right}
+.note-box{margin:10px 0 0;font-size:12.5px;color:var(--faint)}
+.kv{list-style:none;margin:16px 0 0;padding:0;border-radius:14px;border:1px solid var(--border);overflow:hidden}
+.kv li{display:flex;justify-content:space-between;gap:12px;padding:10px 14px;font-size:14px;background:rgba(18,16,28,.35)}
+.kv li:nth-child(even){background:rgba(18,16,28,.6)}
+.kv li span:first-child{color:var(--muted)}.kv li b{text-align:right}
+.proba{display:grid;gap:8px;margin-top:14px}
+.proba div{display:grid;grid-template-columns:110px 1fr 54px;gap:10px;align-items:center;font-size:13px}
+.proba i{display:block;height:9px;border-radius:99px;background:var(--surface-3);overflow:hidden}.proba i b{display:block;height:100%;background:linear-gradient(90deg,var(--primary),var(--secondary))}
+.warns{display:grid;gap:8px;margin-top:14px}
+.warns p{margin:0;padding:10px 12px;border-radius:12px;background:rgba(245,194,107,.1);border:1px solid rgba(245,194,107,.35);color:#fbe3b4;font-size:13px}
+.res-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
+.res-actions .btn{flex:1;min-width:150px;padding:12px 16px;font-size:14px}
+
+/* history + about */
+.toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-bottom:14px}
+.toolbar h3{margin:0;font-family:var(--display);font-size:20px}.toolbar p{margin:4px 0 0;color:var(--faint);font-size:14px}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:13px 14px;text-align:left;white-space:nowrap;border-bottom:1px solid var(--border)}
+th{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--faint);font-weight:700}
+tbody tr{transition:.15s}tbody tr:hover{background:rgba(167,139,250,.07)}
+.tag{display:inline-block;padding:4px 12px;border-radius:999px;font-weight:700;font-size:12.5px;background:rgba(124,58,237,.34);border:1px solid var(--border-strong)}
+.tag.c0{background:rgba(167,139,250,.12)}
+.icon-link{color:var(--accent);display:inline-flex;align-items:center;gap:6px;font-weight:600;text-decoration:none;font-size:13px}
+.icon-link:hover{color:#fff}
+.hist-empty{text-align:center;padding:42px 10px;color:var(--faint)}
+.hist-empty b{display:block;color:#fff;font-family:var(--display);font-size:18px}
+.about-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+.about-grid h3{margin:0;font-family:var(--display);font-size:19px}.about-grid .sub{margin:4px 0 0;color:var(--faint);font-size:14px}
+.spec{display:grid;margin-top:14px}
+.spec div{display:flex;justify-content:space-between;gap:16px;padding:12px 0;border-bottom:1px solid var(--border);font-size:14px}
+.spec div:last-child{border:0}.spec span{color:var(--muted)}.spec b{text-align:right;word-break:break-word}
+.bars{display:grid;gap:14px;margin-top:16px}
+.bar-row{display:grid;grid-template-columns:100px 1fr 54px;gap:12px;align-items:center;font-size:14px}
+.bar-row i{display:block;height:11px;border-radius:99px;background:var(--surface-3);overflow:hidden}
+.bar-row i b{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--primary),var(--secondary));transition:width .9s cubic-bezier(.2,.8,.2,1)}
+.bar-row em{font-style:normal;text-align:right;font-weight:700}
+.notes{margin:14px 0 0;padding:0;list-style:none;display:grid;gap:10px}
+.notes li{padding:12px 14px;border-radius:12px;background:rgba(245,194,107,.08);border:1px solid rgba(245,194,107,.28);color:#f5e2bd;font-size:13.5px}
+
+/* footer */
+footer.foot{margin-top:64px;border-top:1px solid var(--border);background:linear-gradient(180deg,transparent,rgba(27,23,48,.7))}
+.foot-grid{display:grid;grid-template-columns:minmax(0,1.4fr) repeat(2,minmax(0,.8fr));gap:30px;padding:40px 0 26px}
+.foot p{color:var(--faint);font-size:14px;margin:12px 0 0;max-width:46ch}
+.foot h4{margin:0 0 12px;font-size:12px;letter-spacing:.16em;text-transform:uppercase;color:var(--secondary)}
+.foot a.l{display:block;color:var(--muted);text-decoration:none;font-size:14px;padding:4px 0}.foot a.l:hover{color:#fff}
+.foot-bottom{border-top:1px solid var(--border);padding:18px 0 30px;color:var(--faint);font-size:12.5px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,24px);background:var(--surface-3);border:1px solid var(--border-strong);color:#fff;padding:12px 18px;border-radius:14px;font-weight:600;font-size:14px;box-shadow:var(--shadow);opacity:0;pointer-events:none;transition:.28s;z-index:99;max-width:calc(100vw - 32px)}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+
+@media (max-width:960px){
+  .burger{display:grid}
+  nav.menu{position:absolute;top:70px;left:0;right:0;flex-direction:column;align-items:stretch;gap:4px;padding:12px 22px 18px;background:rgba(18,16,28,.97);border-bottom:1px solid var(--border);display:none;margin:0}
+  nav.menu.open{display:flex}
+  nav.menu a{padding:13px 14px}
+  .hero-grid,.predict-grid,.about-grid{grid-template-columns:1fr}
+  .art{max-width:520px}
+  .strip{grid-template-columns:1fr}
+  .result{position:static;min-height:0}
+  .foot-grid{grid-template-columns:1fr 1fr}.foot-grid>div:first-child{grid-column:1/-1}
+}
+@media (max-width:560px){
+  .wrap{padding:0 16px}.hero{padding-top:34px}
+  .fields{grid-template-columns:1fr}.pad{padding:20px}
+  .cta .btn{flex:1}.brand small{display:none}
+  .foot-grid{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></symbol>
+    <symbol id="i-reset" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.7-6.2"/><path d="M3.5 4.5v4.8h4.8"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5 10 17.5 19 7"/></symbol>
+    <symbol id="i-table" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 10h18M9 10v10"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.6v.1"/></symbol>
+  </defs>
+</svg>
+
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="#home" aria-label="NEXORA AI home">
+      <span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M9 23V9l14 14V9"/></svg></span>
+      <span><b>NEXORA <span>AI</span></b><small>Machine learning prediction platform</small></span>
+    </a>
+    <button class="burger" id="burger" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="menu"><svg class="i"><use href="#i-menu"/></svg></button>
+    <nav class="menu" id="menu" aria-label="Main">
+      <a href="#home" data-s="home">Home</a>
+      <a href="#predict" data-s="predict">Predict</a>
+      <a href="#history" data-s="history">History</a>
+      <a href="#about" data-s="about">About model</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+<div class="wrap">
+  <div class="banner err" id="modelBanner" role="alert" hidden><svg class="i"><use href="#i-warn"/></svg><div><b>The model is unavailable.</b><div id="modelBannerText"></div></div></div>
+
+  <!-- HERO -->
+  <section class="hero" id="home">
+    <div class="hero-grid">
+      <div>
+        <span class="eyebrow"><svg class="i" style="width:16px;height:16px"><use href="#i-bolt"/></svg>Powered by machine learning</span>
+        <h1><span class="grad">Smarter predictions,</span><br>in a single click.</h1>
+        <p class="lead" id="homeLead"></p>
+        <div class="cta">
+          <a class="btn primary" href="#predict">Start predicting <svg class="i"><use href="#i-bolt"/></svg></a>
+          <a class="btn ghost" href="#about">Explore the model</a>
+        </div>
+        <div class="trust">
+          <span><svg class="i"><use href="#i-check"/></svg>Validated inputs</span>
+          <span><svg class="i"><use href="#i-check"/></svg>Instant results</span>
+          <span><svg class="i"><use href="#i-check"/></svg>Downloadable reports</span>
+        </div>
+      </div>
+      <div class="art" aria-hidden="true">
+        <svg viewBox="0 0 480 380" role="img">
+          <defs>
+            <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#C4B5FD"/></linearGradient>
+            <radialGradient id="g2" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#7C3AED" stop-opacity=".6"/><stop offset="1" stop-color="#7C3AED" stop-opacity="0"/></radialGradient>
+            <linearGradient id="g3" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2D2650"/><stop offset="1" stop-color="#1B1730"/></linearGradient>
+          </defs>
+          <rect x="6" y="6" width="468" height="368" rx="32" fill="#161227" stroke="rgba(196,181,253,.3)"/>
+          <circle cx="250" cy="190" r="170" fill="url(#g2)" class="pulse"/>
+          <g stroke="rgba(167,139,250,.13)"><path d="M36 80H444M36 150H444M36 220H444M36 290H444"/><path d="M80 30V350M170 30V350M260 30V350M350 30V350M430 30V350"/></g>
+          <rect x="70" y="62" width="340" height="226" rx="22" fill="url(#g3)" stroke="rgba(196,181,253,.35)"/>
+          <rect x="70" y="62" width="340" height="38" rx="22" fill="rgba(124,58,237,.3)"/>
+          <g fill="#C4B5FD"><circle cx="94" cy="81" r="5"/><circle cx="112" cy="81" r="5" opacity=".6"/><circle cx="130" cy="81" r="5" opacity=".35"/></g>
+          <path d="M96 262C160 244 180 160 244 176S330 118 384 112" fill="none" stroke="rgba(167,139,250,.28)" stroke-width="20" stroke-linecap="round"/>
+          <path d="M96 262C160 244 180 160 244 176S330 118 384 112" fill="none" stroke="url(#g1)" stroke-width="4.5" stroke-linecap="round"/>
+          <g fill="#A78BFA"><circle cx="114" cy="236" r="7"/><circle cx="150" cy="258" r="6"/><circle cx="176" cy="214" r="7"/><circle cx="140" cy="204" r="5"/><circle cx="214" cy="228" r="6"/><circle cx="196" cy="256" r="5"/><circle cx="262" cy="212" r="6"/></g>
+          <g fill="#7C3AED" stroke="#fff" stroke-width="2"><circle cx="232" cy="144" r="7"/><circle cx="282" cy="150" r="8"/><circle cx="326" cy="132" r="7"/><circle cx="364" cy="150" r="6"/><circle cx="312" cy="170" r="6"/><circle cx="378" cy="128" r="7"/><circle cx="262" cy="124" r="5"/></g>
+          <g class="float"><rect x="22" y="300" width="164" height="52" rx="16" fill="#241E3F" stroke="rgba(196,181,253,.4)"/><circle cx="48" cy="326" r="9" fill="#A78BFA"/><text x="66" y="322" font-size="10" fill="#D4D0E0" font-family="Inter,sans-serif" font-weight="600">INPUTS</text><text x="66" y="340" font-size="14" fill="#fff" font-family="Inter,sans-serif" font-weight="700">Validated</text></g>
+          <g class="float" style="animation-delay:-3s"><rect x="296" y="24" width="160" height="52" rx="16" fill="#241E3F" stroke="rgba(196,181,253,.4)"/><circle cx="322" cy="50" r="9" fill="#7C3AED"/><text x="340" y="46" font-size="10" fill="#D4D0E0" font-family="Inter,sans-serif" font-weight="600">MODEL</text><text x="340" y="64" font-size="14" fill="#fff" font-family="Inter,sans-serif" font-weight="700">SVC &middot; RBF</text></g>
+        </svg>
+      </div>
+    </div>
+
+    <div class="strip">
+      <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.5 3.2 7.6 8 9 4.8-1.4 8-4.5 8-9V6z"/><path d="m8.8 12.2 2.4 2.4 4.2-4.6"/></svg></div><div><h3>Reliable inputs</h3><p>Every field is checked on the page and again on the server before the model runs.</p></div></div>
+      <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div><div><h3>Instant inference</h3><p>Your saved model answers in milliseconds. It is only used, never retrained or changed.</p></div></div>
+      <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></div><div><h3>Transparent model</h3><p>See exactly what the model is, which inputs it uses and which ones actually move the result.</p></div></div>
+    </div>
+  </section>
+
+  <!-- PREDICT -->
+  <section class="sec" id="predict">
+    <div class="sec-head"><span class="eyebrow">Prediction</span><h2>Run a prediction</h2><p>Enter the inputs the model was trained on, then press Predict.</p></div>
+    <div class="predict-grid">
+      <form class="card pad" id="form" novalidate autocomplete="off">
+        <div class="form-head">
+          <div><h3>Input details</h3><p>All fields are required.</p></div>
+          <button class="btn ghost sm" type="button" id="exampleBtn"><svg class="i" style="width:16px;height:16px"><use href="#i-layers"/></svg>Load example</button>
+        </div>
+        <div class="fields" id="fields"></div>
+        <div class="form-actions">
+          <button class="btn primary" type="submit" id="predictBtn"><svg class="i"><use href="#i-bolt"/></svg><span>Predict</span></button>
+          <button class="btn ghost" type="button" id="resetBtn"><svg class="i"><use href="#i-reset"/></svg>Reset</button>
+        </div>
+        <div class="banner err" id="formError" role="alert" hidden style="margin:16px 0 0"></div>
+      </form>
+
+      <aside class="card pad result" id="result" aria-live="polite">
+        <div class="empty" id="empty">
+          <svg viewBox="0 0 200 130" aria-hidden="true"><rect x="8" y="8" width="184" height="114" rx="20" fill="#231D3D" stroke="rgba(196,181,253,.35)"/><g stroke="rgba(167,139,250,.15)"><path d="M24 44H176M24 74H176M24 104H176"/></g><path d="M26 98c26-6 30-44 60-38s34-26 66-30 20-6 24-10" fill="none" stroke="#A78BFA" stroke-width="4.5" stroke-linecap="round"/><circle cx="172" cy="24" r="7" fill="#7C3AED"/><circle cx="86" cy="60" r="5" fill="#C4B5FD"/></svg>
+          <b>Your result appears here</b>
+          Fill in the form and press Predict.
+        </div>
+        <div id="resultBody" hidden></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- HISTORY -->
+  <section class="sec" id="history">
+    <div class="sec-head"><span class="eyebrow">Session</span><h2>Recent predictions</h2><p>Kept for this browser session only.</p></div>
+    <div class="card pad">
+      <div class="toolbar">
+        <div><h3>History</h3><p>Latest {{ cfg.maxHistory }} predictions.</p></div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap">
+          <a class="btn ghost sm" id="csvBtn" href="/history.csv"><svg class="i"><use href="#i-table"/></svg>Download CSV</a>
+          <button class="btn danger sm" id="clearBtn" type="button"><svg class="i"><use href="#i-trash"/></svg>Clear</button>
+        </div>
+      </div>
+      <div class="table-wrap"><table><thead id="histHead"></thead><tbody id="histBody"></tbody></table></div>
+      <div class="hist-empty" id="histEmpty"><b>No predictions yet</b>Run a prediction and it will show up here.</div>
+    </div>
+  </section>
+
+  <!-- ABOUT -->
+  <section class="sec" id="about">
+    <div class="sec-head"><span class="eyebrow">Model</span><h2>About the model</h2><p>Everything below is read directly from your saved model file.</p></div>
+    <div class="about-grid">
+      <div class="card pad"><h3>Overview</h3><p class="sub">Algorithm and settings.</p><div class="spec" id="spec"></div></div>
+      <div class="card pad"><h3>Input features</h3><p class="sub">Names and order exactly as trained.</p><div class="spec" id="featSpec"></div></div>
+      <div class="card pad" style="grid-column:1/-1">
+        <h3>Which inputs move the result?</h3>
+        <p class="sub">How far each input can shift the model's decision score across the range in its saved training rows, with the other inputs held at their median.</p>
+        <div class="bars" id="bars"></div>
+      </div>
+      <div class="card pad" style="grid-column:1/-1"><h3>Good to know</h3><ul class="notes" id="notes"></ul></div>
+    </div>
+  </section>
+</div>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <div class="foot-grid">
+      <div>
+        <a class="brand" href="#home"><span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M9 23V9l14 14V9"/></svg></span><span><b>NEXORA <span>AI</span></b></span></a>
+        <p>A machine learning prediction platform built with Flask and scikit-learn. Enter your inputs, get an instant prediction and keep a record of your session.</p>
+      </div>
+      <div><h4>Explore</h4><a class="l" href="#home">Home</a><a class="l" href="#predict">Predict</a><a class="l" href="#history">History</a><a class="l" href="#about">About model</a></div>
+      <div><h4>Built with</h4><a class="l" href="https://flask.palletsprojects.com" target="_blank" rel="noopener">Flask</a><a class="l" href="https://scikit-learn.org" target="_blank" rel="noopener">scikit-learn</a><a class="l" href="https://render.com" target="_blank" rel="noopener">Render</a></div>
+    </div>
+    <div class="foot-bottom"><span>&copy; <span id="year"></span> NEXORA AI. All rights reserved.</span><span>For demonstration only. Not for real-world decisions.</span></div>
+  </div>
+</footer>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+const CFG = {{ cfg|tojson }};
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const ico = n => `<svg class="i"><use href="#i-${n}"/></svg>`;
+
+let toastTimer;
+function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 2200); }
+
+/* ---------- menu + active section ---------- */
+const menu = $("#menu"), burger = $("#burger");
+burger.addEventListener("click", () => { const o = menu.classList.toggle("open"); burger.setAttribute("aria-expanded", o); });
+menu.addEventListener("click", e => { if (e.target.closest("a")) { menu.classList.remove("open"); burger.setAttribute("aria-expanded", "false"); } });
+if ("IntersectionObserver" in window) {
+  const io = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) $$("nav.menu a").forEach(a => a.classList.toggle("active", a.dataset.s === en.target.id)); }), { rootMargin: "-45% 0px -50% 0px" });
+  ["home", "predict", "history", "about"].forEach(id => io.observe($("#" + id)));
+}
+$("#year").textContent = new Date().getFullYear();
+
+/* ---------- content derived from the model ---------- */
+function initContent() {
+  const A = CFG.about || {}, names = CFG.features.map(f => f.name);
+  $("#homeLead").textContent = CFG.modelReady
+    ? `Enter ${names.length} inputs (${names.join(", ")}) and a trained ${A.algorithm || "machine learning model"} returns a ${CFG.targetName.toLowerCase()} instantly, with a downloadable report for every result.`
+    : "The model could not be loaded. See the message above.";
+  const spec = [
+    ["Algorithm", A.algorithm], ["Kernel", A.kernel], ["Regularisation (C)", A.C],
+    ["Gamma", A.gamma != null ? A.gamma + (A.gamma_effective ? ` (effective ${A.gamma_effective})` : "") : null],
+    ["Training rows", A.training_rows],
+    ["Support vectors", A.support_vectors ? A.support_vectors.join(" + ") + " = " + A.support_vectors.reduce((a, b) => a + b, 0) : null],
+    ["Output classes", (A.classes || []).join(", ")], ["Probabilities", A.probability ? "Supported" : "Not supported by this model"],
+    ["Preprocessing", A.preprocessing], ["scikit-learn (running)", A.sklearn_runtime],
+  ].filter(r => r[1] !== null && r[1] !== undefined && r[1] !== "");
+  $("#spec").innerHTML = spec.map(r => `<div><span>${esc(r[0])}</span><b>${esc(r[1])}</b></div>`).join("");
+  $("#featSpec").innerHTML = CFG.features.map((f, i) => `<div><span>${i + 1}. ${esc(f.label)}</span><b>${f.type === "choice" ? f.options.map(o => esc(o.label)).join(" / ") : (f.train_min != null ? `number, saved rows ${f.train_min} to ${f.train_max}` : "number")}</b></div>`).join("");
+  $("#notes").innerHTML = (A.notes || []).map(n => `<li>${esc(n)}</li>`).join("");
+  const sens = A.sensitivity;
+  $("#bars").innerHTML = sens ? sens.map(s => `<div class="bar-row"><span>${esc(s.name)}</span><i><b data-w="${s.share}"></b></i><em>${s.share}%</em></div>`).join("") : '<p class="sub">Not available for this model.</p>';
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver((es, ob) => es.forEach(en => { if (en.isIntersecting) { $$("#bars b").forEach(b => b.style.width = b.dataset.w + "%"); ob.disconnect(); } }), { threshold: .2 }).observe($("#bars"));
+  } else $$("#bars b").forEach(b => b.style.width = b.dataset.w + "%");
+  if (!CFG.modelReady) { $("#modelBanner").hidden = false; $("#modelBannerText").textContent = CFG.modelError || ""; $("#predictBtn").disabled = true; }
+}
+
+/* ---------- form ---------- */
+function buildForm() {
+  $("#fields").innerHTML = CFG.features.map(f => {
+    if (f.type === "choice") {
+      return `<div class="field wide" data-name="${f.name}"><div class="lbl" id="l-${f.name}">${esc(f.label)}</div>
+        <div class="options" role="radiogroup" aria-labelledby="l-${f.name}">${f.options.map(o => `
+          <label class="opt"><input type="radio" name="${f.name}" value="${o.value}" ${o.value === f.default ? "checked" : ""}><span>${esc(o.label)}${/^Code \d+$/.test(o.label) ? "" : `<small>code ${o.value}</small>`}</span></label>`).join("")}
+        </div><p class="hint">${esc(f.hint)}</p><p class="err-msg" data-err></p></div>`;
+    }
+    return `<div class="field" data-name="${f.name}"><label for="in-${f.name}">${esc(f.label)}${f.train_min != null ? `<em>saved rows: ${f.train_min}–${f.train_max}</em>` : ""}</label>
+      <div class="input"><input id="in-${f.name}" name="${f.name}" type="number" inputmode="decimal" step="${f.step}" min="${f.min}" max="${f.max}" value="${f.default}" required>${f.unit ? `<span class="unit">${esc(f.unit)}</span>` : ""}</div>
+      <p class="hint">${esc(f.hint)}</p><p class="err-msg" data-err></p></div>`;
+  }).join("");
+  $$("#form input[type=number]").forEach(i => i.addEventListener("input", () => i.classList.remove("bad")));
+}
+function readForm() {
+  const v = {};
+  for (const f of CFG.features) {
+    if (f.type === "choice") { const c = $(`input[name="${f.name}"]:checked`); v[f.name] = c ? Number(c.value) : null; }
+    else { const raw = $(`#in-${f.name}`).value.trim(); v[f.name] = raw === "" ? null : Number(raw); }
+  }
+  return v;
+}
+function clearErrors() { $$("[data-err]").forEach(e => e.textContent = ""); $$("input.bad").forEach(i => i.classList.remove("bad")); $("#formError").hidden = true; }
+function showErrors(fields, message) {
+  for (const [name, msg] of Object.entries(fields || {})) {
+    const box = $(`.field[data-name="${name}"]`); if (!box) continue;
+    $("[data-err]", box).textContent = msg; const i = $("input[type=number]", box); if (i) i.classList.add("bad");
+  }
+  if (message) { $("#formError").hidden = false; $("#formError").innerHTML = `${ico("warn")}<div>${esc(message)}</div>`; }
+}
+function resetForm() {
+  clearErrors();
+  for (const f of CFG.features) {
+    if (f.type === "choice") { const r = $(`input[name="${f.name}"][value="${f.default}"]`); if (r) r.checked = true; }
+    else $(`#in-${f.name}`).value = f.default;
+  }
+  $("#resultBody").hidden = true; $("#empty").hidden = false;
+}
+$("#resetBtn").addEventListener("click", () => { resetForm(); toast("Form reset"); });
+$("#exampleBtn").addEventListener("click", () => {
+  clearErrors();
+  for (const f of CFG.features) {
+    if (f.type === "choice") { const o = f.options[Math.floor(Math.random() * f.options.length)]; $(`input[name="${f.name}"][value="${o.value}"]`).checked = true; }
+    else if (f.train_min != null) $(`#in-${f.name}`).value = Math.round(f.train_min + Math.random() * (f.train_max - f.train_min));
+  }
+  toast("Example values loaded");
+});
+
+/* ---------- predict ---------- */
+$("#form").addEventListener("submit", async e => {
+  e.preventDefault(); clearErrors();
+  const values = readForm(), local = {};
+  for (const f of CFG.features) {
+    const v = values[f.name];
+    if (v === null || Number.isNaN(v)) local[f.name] = "This field is required.";
+    else if (f.type === "number" && (v < f.min || v > f.max)) local[f.name] = `Must be between ${f.min.toLocaleString()} and ${f.max.toLocaleString()}.`;
+  }
+  if (Object.keys(local).length) { showErrors(local, "Please correct the highlighted fields."); return; }
+  const btn = $("#predictBtn"), label = $("span", btn);
+  btn.disabled = true; label.textContent = "Predicting..."; btn.insertAdjacentHTML("afterbegin", '<span class="spin"></span>');
+  try {
+    const r = await fetch("/api/predict", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values) });
+    let d = {}; try { d = await r.json(); } catch (_) {}
+    if (!r.ok) { showErrors(d.fields, d.error || `Request failed (${r.status}).`); return; }
+    renderResult(d); loadHistory(); toast("Prediction complete");
+    if (window.innerWidth <= 960) $("#result").scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (_) {
+    showErrors({}, "Could not reach the server. Check your connection and try again.");
+  } finally { $(".spin", btn)?.remove(); label.textContent = "Predict"; btn.disabled = !CFG.modelReady; }
+});
+
+function renderResult(d) {
+  $("#empty").hidden = true;
+  const body = $("#resultBody"); body.hidden = false;
+  const S = 1.5, pos = d.score === undefined ? 50 : Math.max(0, Math.min(100, (d.score + S) / (2 * S) * 100));
+  const c0 = CFG.classes[0] ? CFG.classes[0].label : "Class 0", c1 = CFG.classes[1] ? CFG.classes[1].label : "Class 1";
+  body.innerHTML = `
+    <div class="res-top"><span class="res-label">${esc(CFG.targetName)}</span><span class="chip">#${d.id}</span></div>
+    <div class="verdict ${d.prediction === 0 ? "c0" : ""}">
+      <div class="meta">Predicted outcome</div>
+      <div class="big">${esc(d.label)}</div>
+      <div class="meta">Predicted class ${d.prediction}</div>
+    </div>
+    ${d.score !== undefined ? `<div class="meter"><div class="meter-bar"><div class="meter-knob" id="knob" style="left:50%"></div></div>
+      <div class="meter-ends"><span>${esc(c0)}</span><span><b>Decision score ${d.score.toFixed(3)}</b></span><span>${esc(c1)}</span></div>
+      <p class="note-box">The decision score shows which side of the model's boundary the inputs fall on, and how far. It is not a probability.</p></div>` : ""}
+    ${d.probabilities ? `<div class="proba">${d.probabilities.map(p => `<div><span>${esc(p.label)}</span><i><b style="width:${(p.value * 100).toFixed(1)}%"></b></i><span>${(p.value * 100).toFixed(1)}%</span></div>`).join("")}</div>` : ""}
+    ${d.warnings && d.warnings.length ? `<div class="warns">${d.warnings.map(w => `<p>${esc(w)}</p>`).join("")}</div>` : ""}
+    <ul class="kv">${d.inputs.map(i => `<li><span>${esc(i.name)}</span><b>${esc(i.value)}</b></li>`).join("")}</ul>
+    <div class="res-actions">
+      <a class="btn primary" href="/report/${d.id}" download>${ico("down")}Download report</a>
+      <button class="btn ghost" type="button" id="againBtn">${ico("reset")}New prediction</button>
+    </div>`;
+  requestAnimationFrame(() => requestAnimationFrame(() => { const k = $("#knob"); if (k) k.style.left = pos + "%"; }));
+  $("#againBtn").addEventListener("click", () => { resetForm(); $("#form").scrollIntoView({ behavior: "smooth", block: "start" }); });
+}
+
+/* ---------- history ---------- */
+async function loadHistory() {
+  try {
+    const r = await fetch("/api/history"); const d = await r.json(); const rows = d.history || [];
+    $("#histEmpty").hidden = rows.length > 0; $(".table-wrap").hidden = rows.length === 0;
+    $("#csvBtn").hidden = rows.length === 0; $("#clearBtn").hidden = rows.length === 0;
+    $("#histHead").innerHTML = rows.length ? `<tr><th>#</th><th>Time</th>${CFG.features.map(f => `<th>${esc(f.label)}</th>`).join("")}<th>Result</th>${rows[0].score != null ? "<th>Score</th>" : ""}<th>Report</th></tr>` : "";
+    $("#histBody").innerHTML = rows.map(e => `<tr><td>${e.id}</td><td>${esc(new Date(e.time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</td>
+      ${e.inputs.map(i => `<td>${esc(i.value)}</td>`).join("")}
+      <td><span class="tag ${e.prediction === 0 ? "c0" : ""}">${esc(e.label)}</span></td>${e.score != null ? `<td>${e.score.toFixed(3)}</td>` : ""}
+      <td><a class="icon-link" href="/report/${e.id}" download>${ico("down")}Report</a></td></tr>`).join("");
+  } catch (_) { /* history is optional */ }
+}
+$("#clearBtn").addEventListener("click", async () => {
+  if (!confirm("Clear all predictions from this session?")) return;
+  await fetch("/api/history/clear", { method: "POST" }); await loadHistory(); toast("History cleared");
+});
+
+buildForm(); initContent(); loadHistory();
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=os.environ.get("FLASK_DEBUG") == "1")
