@@ -1,14 +1,16 @@
 """
 NEXORA AI - Machine Learning web application (Flask).
 
-Serves a pre-trained scikit-learn model (model.pickle) through a premium,
-single-page dashboard. Everything (backend, HTML, CSS, JavaScript) lives in
-this one file.
+Predicts whether a person has a laptop from Age, Gender, Region, Occupation and
+Income, using the "Dataset of Laptop Users" (Laptop-Users.csv, 20 rows).
+
+Two models are available and can be compared side by side in the app:
+  * Improved  - Logistic Regression with scaled/one-hot features, fitted when the
+                app starts from the 20 dataset rows embedded below.
+  * Original  - your saved model.pickle (an SVC), loaded as-is and never modified.
 
 Run locally:   python app.py            -> http://localhost:5000
 Production:    gunicorn app:app         (Render provides $PORT)
-
-The model is only ever LOADED. It is never retrained or modified.
 """
 from __future__ import annotations
 
@@ -26,29 +28,20 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from flask import Flask, Response, jsonify, render_template_string, request, session
+from sklearn.base import clone
+from sklearn.compose import ColumnTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import LeaveOneOut, RepeatedStratifiedKFold, cross_val_predict, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 # =========================================================================== #
-#  EDIT HERE (optional): human-readable meaning of your model's encoded values
+#  SETTINGS
 # =========================================================================== #
-# model.pickle stores only the trained classifier. It does not record what the
-# numeric codes mean, so by default the app shows the exact codes the model was
-# trained on (for example "Code 0"). Fill in the labels below once you know
-# them and the whole app (form, results, history, reports) will use them.
-#
-# Example:
-#   CATEGORY_LABELS = {
-#       "Gender":     {0: "Female", 1: "Male"},
-#       "Region":     {0: "Urban",  1: "Rural"},
-#       "Occupation": {0: "Student", 1: "Salaried", 2: "Business", 3: "Other"},
-#   }
-#   CLASS_LABELS = {0: "Will not buy", 1: "Will buy"}
-#   TARGET_NAME = "Purchase decision"
 APP_NAME = "NEXORA AI"
-TARGET_NAME = "Prediction"          # what the model predicts, e.g. "Purchase decision"
-CLASS_LABELS: dict[int, str] = {}   # meaning of output classes 0 and 1
-CATEGORY_LABELS: dict[str, dict[int, str]] = {"Gender": {}, "Region": {}, "Occupation": {}}
-UNITS = {"Age": "", "Income": ""}   # e.g. {"Age": "years", "Income": "INR / month"}
-# =========================================================================== #
+TARGET_NAME = "Laptop ownership"
+CLASS_LABELS: dict[int, str] = {0: "Does not have a laptop", 1: "Has a laptop"}
+UNITS = {"Age": "years", "Income": ""}   # the dataset does not state the Income unit
 
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_CANDIDATES = [os.environ.get("MODEL_PATH"), BASE_DIR / "model.pickle", BASE_DIR / "model_1.pickle"]
@@ -56,7 +49,7 @@ MODEL_CANDIDATES = [os.environ.get("MODEL_PATH"), BASE_DIR / "model.pickle", BAS
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("nexora")
 
-# Exact input features, in the exact order the model was trained on.
+# Exact input features, in the exact order the original model was trained on.
 FEATURES = ["Age", "Gender", "Region", "Occupation", "Income"]
 NUMERIC = ["Age", "Income"]
 CATEGORICAL = ["Gender", "Region", "Occupation"]
@@ -64,20 +57,61 @@ CATEGORICAL = ["Gender", "Region", "Occupation"]
 HARD_LIMITS = {"Age": (0, 120), "Income": (0, 1_000_000_000)}
 MAX_HISTORY = 20
 
+# Dataset text -> numeric codes. These are the codes the original model was
+# trained with (alphabetical order, as produced by LabelEncoder), verified by
+# matching the rows stored inside model.pickle against Laptop-Users.csv.
+RAW_CODES = {
+    "Gender": {"female": 0, "male": 1},
+    "Region": {"city": 0, "countryside": 1},
+    "Occupation": {"banker": 0, "officer": 1, "student": 2, "teacher": 3},
+}
+TARGET_CODES = {"no": 0, "yes": 1}
+CATEGORY_LABELS = {n: {c: raw.capitalize() for raw, c in m.items()} for n, m in RAW_CODES.items()}
 
-# --------------------------------------------------------------------------- #
-# Model loading (never retrains or modifies the model)
-# --------------------------------------------------------------------------- #
-def _find_model_path() -> Path | None:
-    for cand in MODEL_CANDIDATES:
-        if cand and Path(cand).is_file():
-            return Path(cand)
-    return None
+# Laptop-Users.csv (Kaggle: alyeasin/dataset-of-laptop-users), embedded as-is.
+DATASET_CSV = """Age,Gender,Region,Occupation,Income,Has Laptop
+14,male,city,student,0,no
+34,female,city,teacher,22000,no
+42,male,countryside,banker,24000,yes
+30,male,countryside,teacher,25000,no
+16,male,city,student,0,no
+33,female,city,banker,20000,yes
+26,female,city,student,8000,yes
+22,male,city,student,4000,yes
+28,female,countryside,teacher,12000,no
+27,female,city,student,7000,yes
+19,male,city,student,10000,no
+26,female,city,student,11000,yes
+29,female,countryside,banker,18000,yes
+36,male,countryside,banker,26000,no
+35,male,city,student,8000,yes
+54,male,city,officer,30000,yes
+15,male,city,student,2000,yes
+49,female,countryside,officer,25000,yes
+26,male,city,teacher,14000,no
+43,male,city,banker,27000,no
+"""
 
 
-def load_model():
-    """Return (model, model_path, error_message)."""
-    path = _find_model_path()
+# =========================================================================== #
+#  DATA AND MODELS
+# =========================================================================== #
+def load_dataset() -> tuple[pd.DataFrame, pd.Series]:
+    df = pd.read_csv(io.StringIO(DATASET_CSV))
+    X = pd.DataFrame({
+        "Age": df["Age"], "Gender": df["Gender"].map(RAW_CODES["Gender"]),
+        "Region": df["Region"].map(RAW_CODES["Region"]), "Occupation": df["Occupation"].map(RAW_CODES["Occupation"]),
+        "Income": df["Income"],
+    })[FEATURES].astype(float)
+    y = df["Has Laptop"].map(TARGET_CODES)
+    if X.isna().any().any() or y.isna().any():
+        raise ValueError("Dataset contains values that are not in the code tables.")
+    return X, y.astype(int)
+
+
+def load_original():
+    """Load the user's saved model. Returns (model, path, error). Never modifies it."""
+    path = next((Path(c) for c in MODEL_CANDIDATES if c and Path(c).is_file()), None)
     if path is None:
         return None, None, "model.pickle was not found next to app.py."
     try:
@@ -91,38 +125,111 @@ def load_model():
     except Exception as exc:  # corrupt file, missing packages, version problems
         log.exception("Failed to load model")
         return None, path, f"model.pickle could not be loaded ({type(exc).__name__}: {exc})."
-
-    if not hasattr(mdl, "predict"):
-        return None, path, f"The loaded object ({type(mdl).__name__}) has no predict() method."
     names = getattr(mdl, "feature_names_in_", None)
-    if names is not None and list(names) != FEATURES:
-        return None, path, f"Model expects features {list(names)}, but this app is built for {FEATURES}."
-    n_in = getattr(mdl, "n_features_in_", len(FEATURES))
-    if n_in != len(FEATURES):
-        return None, path, f"Model expects {n_in} features, but this app provides {len(FEATURES)}."
+    if not hasattr(mdl, "predict") or (names is not None and list(names) != FEATURES):
+        return None, path, f"model.pickle does not match the expected inputs {FEATURES}."
     return mdl, path, None
 
 
-MODEL, MODEL_PATH, MODEL_ERROR = load_model()
-HAS_PROBA = bool(MODEL is not None and hasattr(MODEL, "predict_proba"))
-HAS_SCORE = bool(MODEL is not None and hasattr(MODEL, "decision_function"))
+def build_improved() -> Pipeline:
+    """Standardise Age/Income, one-hot encode the categories, then Logistic Regression."""
+    prep = ColumnTransformer([
+        ("num", StandardScaler(), NUMERIC),
+        ("cat", OneHotEncoder(handle_unknown="ignore", drop="if_binary"), CATEGORICAL),
+    ])
+    return Pipeline([("prep", prep), ("clf", LogisticRegression(C=10, max_iter=1000))])
 
 
-# --------------------------------------------------------------------------- #
-# Facts derived from the model itself (nothing invented)
-# --------------------------------------------------------------------------- #
-def _training_rows():
-    """Training rows kept inside the SVC (its support vectors), if available."""
-    sv = getattr(MODEL, "support_vectors_", None)
-    if sv is None:
+def evaluate(est, X, y) -> dict | None:
+    """Honest accuracy estimates: every row is predicted by a model that never saw it."""
+    try:
+        loo = (cross_val_predict(clone(est), X, y, cv=LeaveOneOut()) == y).mean()
+        rep = cross_val_score(clone(est), X, y, cv=RepeatedStratifiedKFold(n_splits=4, n_repeats=10, random_state=0)).mean()
+        return {"loo": round(float(loo), 3), "repeated": round(float(rep), 3)}
+    except Exception:
+        log.exception("Could not evaluate model")
         return None
-    if hasattr(sv, "toarray"):
-        sv = sv.toarray()
-    sv = np.asarray(sv, dtype=float)
-    return sv if sv.ndim == 2 and sv.shape[1] == len(FEATURES) else None
 
 
-TRAIN = _training_rows() if MODEL is not None else None
+def pos_index(est) -> int:
+    return list(est.classes_).index(1)
+
+
+def score_fn(est, frame: pd.DataFrame) -> np.ndarray:
+    """Probability of class 1 if the model has one, otherwise its decision score."""
+    if hasattr(est, "predict_proba"):
+        return est.predict_proba(frame)[:, pos_index(est)]
+    return np.asarray(est.decision_function(frame), dtype=float).ravel()
+
+
+def sensitivity(est, X) -> list[dict] | None:
+    """How far each input alone can move the model's output across its range in the data."""
+    try:
+        base = pd.Series({n: (X[n].mode()[0] if n in CATEGORICAL else X[n].median()) for n in FEATURES})
+        spans = {}
+        for name in FEATURES:
+            vals = np.unique(X[name]) if name in CATEGORICAL else np.linspace(X[name].min(), X[name].max(), 25)
+            grid = pd.DataFrame([base.values] * len(vals), columns=FEATURES)
+            grid[name] = vals
+            s = score_fn(est, grid)
+            spans[name] = float(s.max() - s.min())
+        total = sum(spans.values()) or 1.0
+        return [{"name": n, "share": round(spans[n] / total * 100, 1)} for n in sorted(spans, key=spans.get, reverse=True)]
+    except Exception:
+        log.exception("Could not compute input sensitivity")
+        return None
+
+
+def original_spec(mdl) -> list[list]:
+    p = mdl.get_params() if hasattr(mdl, "get_params") else {}
+    fit_shape = getattr(mdl, "shape_fit_", None)
+    n_sv = getattr(mdl, "n_support_", None)
+    gamma_eff = getattr(mdl, "_gamma", None)
+    spec = [["Algorithm", type(mdl).__name__ + (f" ({p['kernel']} kernel)" if p.get("kernel") else "")],
+            ["Regularisation (C)", p.get("C")]]
+    if p.get("gamma") is not None:
+        spec.append(["Gamma", f"{p['gamma']}" + (f" (effective {float(gamma_eff):.3g})" if gamma_eff is not None else "")])
+    if fit_shape is not None:
+        spec.append(["Training rows", int(fit_shape[0])])
+    if n_sv is not None:
+        spec.append(["Support vectors", " + ".join(str(int(x)) for x in n_sv)])
+    spec += [["Preprocessing", "None stored in model.pickle; inputs are used exactly as entered"],
+             ["Probabilities", "Supported" if hasattr(mdl, "predict_proba") else "Not supported by this model"]]
+    return [r for r in spec if r[1] not in (None, "")]
+
+
+X_ALL, Y_ALL = load_dataset()
+ORIGINAL, MODEL_PATH, ORIGINAL_ERROR = load_original()
+IMPROVED = build_improved().fit(X_ALL, Y_ALL)
+BASELINE = round(float(max(Y_ALL.mean(), 1 - Y_ALL.mean())), 3)
+
+MODELS: dict[str, dict] = {
+    "improved": {
+        "estimator": IMPROVED, "label": "Improved", "algorithm": "Logistic Regression",
+        "description": f"Retrained on all {len(X_ALL)} dataset rows with scaled Age and Income and one-hot Gender, Region and Occupation.",
+        "spec": [["Algorithm", "Logistic Regression (C=10)"],
+                 ["Preprocessing", "Age and Income standardised; Gender, Region and Occupation one-hot encoded"],
+                 ["Training rows", len(X_ALL)], ["Probabilities", "Supported"]],
+    }
+}
+if ORIGINAL is not None:
+    MODELS["original"] = {
+        "estimator": ORIGINAL, "label": "Original", "algorithm": type(ORIGINAL).__name__,
+        "description": "Your saved model.pickle, used exactly as it was trained (unscaled features).",
+        "spec": original_spec(ORIGINAL),
+    }
+for _m in MODELS.values():
+    _m["metrics"] = evaluate(_m["estimator"], X_ALL, Y_ALL)
+    _m["sensitivity"] = sensitivity(_m["estimator"], X_ALL)
+    _m["has_proba"] = hasattr(_m["estimator"], "predict_proba")
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "improved")
+if DEFAULT_MODEL not in MODELS:
+    DEFAULT_MODEL = "improved"
+MODEL_ERROR = None
+log.info("Models ready: %s (default %s, majority baseline %.2f)",
+         {k: v["metrics"] for k, v in MODELS.items()}, DEFAULT_MODEL, BASELINE)
+if ORIGINAL_ERROR:
+    log.warning("Original model unavailable: %s", ORIGINAL_ERROR)
 
 
 def _label(name: str, code: int) -> str:
@@ -139,109 +246,57 @@ def _fmt(v: float):
 
 def build_feature_config() -> list[dict]:
     feats = []
-    for j, name in enumerate(FEATURES):
-        col = TRAIN[:, j] if TRAIN is not None else None
+    for name in FEATURES:
+        col = X_ALL[name]
         if name in CATEGORICAL:
-            codes = set(int(v) for v in col) if col is not None else set()
-            codes |= set(CATEGORY_LABELS.get(name, {}).keys())
-            codes = sorted(codes)
+            codes = sorted(RAW_CODES[name].values())
             feats.append({
                 "name": name, "label": name, "type": "choice",
                 "options": [{"value": c, "label": _label(name, c)} for c in codes],
-                "default": codes[0] if codes else 0,
-                "hint": "Codes seen in the model's saved training rows."
-                        + ("" if CATEGORY_LABELS.get(name) else " Add labels in app.py (CATEGORY_LABELS)."),
+                "seen": sorted(int(v) for v in col.unique()), "default": codes[0], "hint": "",
             })
         else:
-            lo, hi = (float(col.min()), float(col.max())) if col is not None else (None, None)
+            lo, hi = float(col.min()), float(col.max())
             feats.append({
                 "name": name, "label": name, "type": "number", "unit": UNITS.get(name, ""),
                 "min": HARD_LIMITS[name][0], "max": HARD_LIMITS[name][1], "step": 1,
-                "train_min": _fmt(lo) if lo is not None else None,
-                "train_max": _fmt(hi) if hi is not None else None,
-                "default": _fmt(float(np.median(col))) if col is not None else 0,
-                "hint": (f"Saved training rows range from {_fmt(lo)} to {_fmt(hi)}." if lo is not None else ""),
+                "train_min": _fmt(lo), "train_max": _fmt(hi), "default": int(round(float(col.median()))),
+                "hint": f"The dataset ranges from {_fmt(lo)} to {_fmt(hi)}.",
             })
     return feats
 
 
-def compute_sensitivity() -> list[dict] | None:
-    """How far each input can move the decision score across its training range."""
-    if TRAIN is None or not HAS_SCORE:
-        return None
-    try:
-        base = np.median(TRAIN, axis=0)
-        spans = {}
-        for j, name in enumerate(FEATURES):
-            vals = np.unique(TRAIN[:, j]) if name in CATEGORICAL else np.linspace(TRAIN[:, j].min(), TRAIN[:, j].max(), 25)
-            grid = np.tile(base, (len(vals), 1))
-            grid[:, j] = vals
-            scores = np.asarray(MODEL.decision_function(pd.DataFrame(grid, columns=FEATURES)), dtype=float).ravel()
-            spans[name] = float(scores.max() - scores.min())
-        total = sum(spans.values()) or 1.0
-        return [{"name": n, "share": round(spans[n] / total * 100, 1)}
-                for n in sorted(spans, key=spans.get, reverse=True)]
-    except Exception:
-        log.exception("Could not compute feature sensitivity")
-        return None
+FEATURE_CONFIG = build_feature_config()
 
 
-def build_about() -> dict:
-    if MODEL is None:
-        return {}
-    p = MODEL.get_params() if hasattr(MODEL, "get_params") else {}
-    import sklearn
-
-    fit_shape = getattr(MODEL, "shape_fit_", None)
-    n_sv = getattr(MODEL, "n_support_", None)
-    gamma_eff = getattr(MODEL, "_gamma", None)
-    sens = compute_sensitivity()
-    notes = []
-    if sens and sens[0]["share"] >= 90:
-        notes.append(
-            f"{sens[0]['name']} accounts for about {sens[0]['share']:.0f}% of the model's sensitivity. "
-            "Features were not scaled before training, so the other inputs have very little effect on the result."
-        )
-    if fit_shape is not None and fit_shape[0] < 200:
-        notes.append(f"The model was trained on only {fit_shape[0]} rows, so treat its output as a demonstration, not as evidence.")
-    if not HAS_PROBA:
-        notes.append("This model was saved without probability support, so no probabilities are shown. The decision score is not a probability.")
-    notes.append("Predictions are generated by a statistical model and must not be used for real-world decisions.")
-    return {
-        "algorithm": type(MODEL).__name__,
-        "kernel": p.get("kernel"),
-        "C": p.get("C"),
-        "gamma": p.get("gamma"),
-        "gamma_effective": (f"{float(gamma_eff):.3g}" if gamma_eff is not None else None),
-        "classes": [int(c) for c in getattr(MODEL, "classes_", [])],
-        "n_features": len(FEATURES),
-        "features": FEATURES,
-        "training_rows": int(fit_shape[0]) if fit_shape is not None else None,
-        "support_vectors": [int(x) for x in n_sv] if n_sv is not None else None,
-        "probability": HAS_PROBA,
-        "preprocessing": "None is stored in model.pickle. Inputs are passed to the model exactly as entered.",
-        "sklearn_runtime": sklearn.__version__,
-        "sensitivity": sens,
-        "notes": notes,
-    }
+def build_notes() -> list[str]:
+    notes = [f"Only {len(X_ALL)} people are in the dataset, so accuracy figures are rough estimates "
+             "and can easily be 15 to 20 points off in either direction.",
+             f"Always answering \"{CLASS_LABELS[1]}\" would be right {BASELINE * 100:.0f}% of the time, "
+             "which is the bar a useful model has to beat."]
+    for key, m in MODELS.items():
+        top = (m.get("sensitivity") or [None])[0]
+        if top and top["share"] >= 90:
+            notes.append(f"{m['label']} model: {top['name']} accounts for about {top['share']:.0f}% of the result, "
+                         "so the other inputs have very little effect.")
+    notes.append("The Improved model's regularisation strength was picked using these same rows, so its tested accuracy is "
+                 "slightly optimistic. Its percentages can look very sure of themselves; do not take them literally.")
+    notes.append("Predictions come from a statistical model and must not be used for real-world decisions.")
+    return notes
 
 
-FEATURE_CONFIG = build_feature_config() if MODEL is not None else []
-ABOUT = build_about() if MODEL is not None else {}
+NOTES = build_notes()
 
 
 def client_config() -> dict:
     return {
-        "appName": APP_NAME,
-        "targetName": TARGET_NAME,
-        "modelReady": MODEL is not None,
-        "modelError": MODEL_ERROR,
-        "features": FEATURE_CONFIG,
-        "classes": [{"value": c, "label": _class_label(c)} for c in ABOUT.get("classes", [0, 1])],
-        "hasProba": HAS_PROBA,
-        "hasScore": HAS_SCORE,
-        "about": ABOUT,
-        "maxHistory": MAX_HISTORY,
+        "appName": APP_NAME, "targetName": TARGET_NAME, "features": FEATURE_CONFIG,
+        "classes": [{"value": c, "label": _class_label(c)} for c in (0, 1)],
+        "default": DEFAULT_MODEL, "baseline": BASELINE, "rows": len(X_ALL), "notes": NOTES,
+        "originalError": ORIGINAL_ERROR, "maxHistory": MAX_HISTORY,
+        "models": {k: {"label": m["label"], "algorithm": m["algorithm"], "description": m["description"],
+                       "spec": m["spec"], "metrics": m["metrics"], "sensitivity": m["sensitivity"],
+                       "hasProba": m["has_proba"]} for k, m in MODELS.items()},
     }
 
 
@@ -275,7 +330,7 @@ def parse_inputs(payload) -> dict[str, float]:
         if name in CATEGORICAL:
             allowed = {o["value"] for o in cfg[name]["options"]}
             if v != int(v) or int(v) not in allowed:
-                errors[name] = f"Choose one of the available options ({sorted(allowed)})."
+                errors[name] = "Choose one of the available options."
                 continue
             v = int(v)
         else:
@@ -292,25 +347,27 @@ def parse_inputs(payload) -> dict[str, float]:
 def range_warnings(values: dict[str, float]) -> list[str]:
     out = []
     for f in FEATURE_CONFIG:
-        if f["type"] == "number" and f.get("train_min") is not None:
-            v = values[f["name"]]
-            if v < f["train_min"] or v > f["train_max"]:
-                out.append(f"{f['label']} {_fmt(v)} is outside the range in the model's saved training rows "
-                           f"({f['train_min']} to {f['train_max']}), so the model is extrapolating.")
+        v = values[f["name"]]
+        if f["type"] == "choice" and int(v) not in f["seen"]:
+            out.append(f"{f['label']} \"{_label(f['name'], int(v))}\" does not appear in the dataset, so the model has no evidence about it.")
+        elif f["type"] == "number" and (v < f["train_min"] or v > f["train_max"]):
+            out.append(f"{f['label']} {_fmt(v)} is outside the range in the dataset ({f['train_min']} to {f['train_max']}), "
+                       "so the model is extrapolating.")
     return out
 
 
-def run_model(values: dict[str, float]) -> dict:
-    # DataFrame keeps the exact feature names, order and dtype the model was fitted with.
+def run_model(est, values: dict[str, float]) -> dict:
+    # A DataFrame keeps the exact feature names, order and dtype the models were fitted with.
     df = pd.DataFrame([[float(values[n]) for n in FEATURES]], columns=FEATURES)
-    pred = int(MODEL.predict(df)[0])
+    pred = int(est.predict(df)[0])
     result = {"prediction": pred, "label": _class_label(pred)}
-    if HAS_SCORE:
-        result["score"] = round(float(np.asarray(MODEL.decision_function(df)).ravel()[0]), 4)
-    if HAS_PROBA:
-        proba = MODEL.predict_proba(df)[0]
+    if hasattr(est, "decision_function"):
+        result["score"] = round(float(np.asarray(est.decision_function(df)).ravel()[0]), 4)
+    if hasattr(est, "predict_proba"):
+        proba = est.predict_proba(df)[0]
+        result["probability"] = round(float(proba[pos_index(est)]), 4)
         result["probabilities"] = [{"class": int(c), "label": _class_label(int(c)), "value": round(float(p), 4)}
-                                   for c, p in zip(MODEL.classes_, proba)]
+                                   for c, p in zip(est.classes_, proba)]
     return result
 
 
@@ -319,7 +376,7 @@ def describe_inputs(values: dict[str, float]) -> list[dict]:
     for name in FEATURES:
         v = values[name]
         if name in CATEGORICAL:
-            shown = f"{_label(name, int(v))} (code {int(v)})" if CATEGORY_LABELS.get(name, {}).get(int(v)) else f"Code {int(v)}"
+            shown = _label(name, int(v))
         else:
             unit = UNITS.get(name, "")
             shown = f"{_fmt(v):,}" + (f" {unit}" if unit else "")
@@ -337,11 +394,12 @@ def get_history() -> list[dict]:
 
 def entry_view(e: dict) -> dict:
     values = dict(zip(FEATURES, e["x"]))
-    out = {
+    key = e.get("m", DEFAULT_MODEL)
+    return {
         "id": e["i"], "time": e["t"], "prediction": e["p"], "label": _class_label(e["p"]),
-        "score": e.get("s"), "inputs": describe_inputs(values),
+        "score": e.get("s"), "probability": e.get("q"), "inputs": describe_inputs(values),
+        "model": MODELS.get(key, {}).get("label", key),
     }
-    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -351,7 +409,7 @@ app = Flask(__name__)
 _secret = os.environ.get("SECRET_KEY")
 if not _secret:
     # Stable across gunicorn workers/restarts so sessions keep working. Set SECRET_KEY on Render for stronger security.
-    seed = MODEL_PATH.read_bytes() if MODEL_PATH and MODEL_PATH.exists() else b"nexora"
+    seed = MODEL_PATH.read_bytes() if MODEL_PATH and MODEL_PATH.exists() else DATASET_CSV.encode()
     _secret = hashlib.sha256(b"nexora-ai:" + seed).hexdigest()
     log.warning("SECRET_KEY is not set; using a derived key. Set SECRET_KEY in production.")
 app.config.update(
@@ -363,10 +421,6 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=60 * 60 * 24 * 7,
 )
 app.json.sort_keys = False
-if MODEL is None:
-    log.error("Starting without a model: %s", MODEL_ERROR)
-else:
-    log.info("Loaded %s from %s", type(MODEL).__name__, MODEL_PATH)
 
 
 @app.after_request
@@ -394,10 +448,11 @@ def on_error(err):
     return jsonify(error="Something went wrong on the server. Please try again."), 500
 
 
-def require_model():
-    if MODEL is None:
-        return jsonify(error=MODEL_ERROR or "The model is not available."), 503
-    return None
+def pick_model():
+    key = request.args.get("model", DEFAULT_MODEL)
+    if key not in MODELS:
+        raise ValidationError({"model": f"Unknown model. Choose one of {list(MODELS)}."})
+    return key, MODELS[key]
 
 
 @app.get("/")
@@ -407,38 +462,45 @@ def index():
 
 @app.get("/health")
 def health():
-    if MODEL is None:
-        return jsonify(status="error", detail=MODEL_ERROR), 503
-    return jsonify(status="ok", model=type(MODEL).__name__)
+    return jsonify(status="ok", models=list(MODELS), original_loaded=ORIGINAL is not None)
 
 
 @app.post("/api/predict")
 def api_predict():
-    blocked = require_model()
-    if blocked:
-        return blocked
+    key, info = pick_model()
     values = parse_inputs(request.get_json(silent=True))
     try:
-        result = run_model(values)
+        result = run_model(info["estimator"], values)
     except Exception:
         log.exception("Prediction failed")
         return jsonify(error="The model could not produce a prediction for these inputs."), 500
 
+    others = []
+    for okey, oinfo in MODELS.items():
+        if okey == key:
+            continue
+        try:
+            o = run_model(oinfo["estimator"], values)
+            others.append({"key": okey, "label": oinfo["label"], "prediction": o["prediction"], "result": o["label"],
+                           "probability": o.get("probability"), "score": o.get("score")})
+        except Exception:
+            log.exception("Comparison model %s failed", okey)
+
     hist = get_history()
     rid = int(session.get("n", 0)) + 1
     entry = {"i": rid, "t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-             "x": [_fmt(values[n]) for n in FEATURES], "p": result["prediction"]}
+             "x": [_fmt(values[n]) for n in FEATURES], "p": result["prediction"], "m": key}
     if "score" in result:
         entry["s"] = result["score"]
+    if "probability" in result:
+        entry["q"] = result["probability"]
     hist.append(entry)
     session["h"] = hist[-MAX_HISTORY:]
     session["n"] = rid
     session.permanent = True
 
-    return jsonify(
-        id=rid, time=entry["t"], inputs=describe_inputs(values), warnings=range_warnings(values),
-        history_count=len(session["h"]), **result,
-    )
+    return jsonify(id=rid, time=entry["t"], model=key, model_label=info["label"], inputs=describe_inputs(values),
+                   warnings=range_warnings(values), others=others, history_count=len(session["h"]), **result)
 
 
 @app.get("/api/history")
@@ -456,9 +518,10 @@ def api_history_clear():
 def history_csv():
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["id", "time_utc", *FEATURES, "predicted_class", "predicted_label", "decision_score"])
+    w.writerow(["id", "time_utc", *FEATURES, "predicted_class", "predicted_label", "probability_has_laptop", "decision_score", "model"])
     for e in get_history():
-        w.writerow([e["i"], e["t"], *e["x"], e["p"], _class_label(e["p"]), e.get("s", "")])
+        w.writerow([e["i"], e["t"], *e["x"], e["p"], _class_label(e["p"]), e.get("q", ""), e.get("s", ""),
+                    MODELS.get(e.get("m", ""), {}).get("label", e.get("m", ""))])
     return Response(buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": "attachment; filename=nexora-ai-history.csv"})
 
@@ -469,8 +532,9 @@ def report(rid: int):
     if entry is None:
         return jsonify(error="That prediction is no longer in your session history."), 404
     view = entry_view(entry)
-    html = render_template_string(REPORT, app_name=APP_NAME, target=TARGET_NAME, e=view, about=ABOUT,
-                                  has_score=HAS_SCORE, generated=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+    info = MODELS.get(entry.get("m", DEFAULT_MODEL), MODELS[DEFAULT_MODEL])
+    html = render_template_string(REPORT, app_name=APP_NAME, target=TARGET_NAME, e=view, m=info, baseline=BASELINE,
+                                  rows=len(X_ALL), generated=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
     return Response(html, mimetype="text/html",
                     headers={"Content-Disposition": f"attachment; filename=nexora-ai-report-{rid}.html"})
 
@@ -498,14 +562,13 @@ tr:last-child td{border-bottom:0}
 <div class="head"><div><h1>NEXORA <span>AI</span></h1><div class="sub">Prediction report #{{ e.id }}</div></div>
 <div class="sub">Predicted {{ e.time }}<br>Generated {{ generated }}</div></div>
 <div class="card"><h2>{{ target }}</h2><p class="big">{{ e.label }}</p>
-<div class="sub">Predicted class {{ e.prediction }}{% if has_score and e.score is not none %} &middot; Decision score {{ '%.3f' % e.score }} (not a probability){% endif %}</div></div>
+<div class="sub">{% if e.probability is not none %}Estimated probability of "Has a laptop": {{ '%.0f' % (e.probability * 100) }}%{% elif e.score is not none %}Decision score {{ '%.3f' % e.score }} (not a probability){% endif %}</div></div>
 <div class="card"><h2>Inputs</h2><table>{% for r in e.inputs %}<tr><td>{{ r.name }}</td><td>{{ r.value }}</td></tr>{% endfor %}</table></div>
 <div class="card"><h2>Model</h2><table>
-<tr><td>Algorithm</td><td>{{ about.algorithm }}{% if about.kernel %} ({{ about.kernel }} kernel){% endif %}</td></tr>
-<tr><td>Input features</td><td>{{ about.features|join(', ') }}</td></tr>
-{% if about.training_rows %}<tr><td>Training rows</td><td>{{ about.training_rows }}</td></tr>{% endif %}
-<tr><td>Probabilities</td><td>{{ 'Supported' if about.probability else 'Not supported by this model' }}</td></tr></table></div>
-<p class="note">{% for n in about.notes %}{{ n }} {% endfor %}</p>
+<tr><td>Model used</td><td>{{ m.label }} ({{ m.algorithm }})</td></tr>
+{% if m.metrics %}<tr><td>Cross-validated accuracy</td><td>{{ '%.0f' % (m.metrics.loo * 100) }}% (always guessing the majority: {{ '%.0f' % (baseline * 100) }}%)</td></tr>{% endif %}
+<tr><td>Dataset size</td><td>{{ rows }} rows</td></tr></table></div>
+<p class="note">With so few rows, accuracy figures are rough estimates. Predictions must not be used for real-world decisions.</p>
 </div></body></html>"""
 
 
@@ -517,8 +580,8 @@ PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>{{ app_name }} | Machine Learning Prediction Platform</title>
-<meta name="description" content="NEXORA AI is a machine learning prediction platform powered by a trained Support Vector Classifier.">
+<title>{{ app_name }} | Laptop Ownership Predictor</title>
+<meta name="description" content="NEXORA AI is a machine learning prediction platform that predicts laptop ownership and compares an improved model with your original one.">
 <meta name="theme-color" content="#12101C">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%237C3AED'/%3E%3Cpath d='M9 23V9l14 14V9' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -626,17 +689,14 @@ nav.menu a.active{background:rgba(124,58,237,.28);color:#fff}
 .input input:focus{outline:none;border-color:var(--secondary);box-shadow:0 0 0 4px rgba(167,139,250,.2)}
 .input input.bad{border-color:var(--danger);box-shadow:0 0 0 4px rgba(255,122,144,.12)}
 .input .unit{position:absolute;right:14px;top:50%;transform:translateY(-50%);color:var(--faint);font-size:12.5px;pointer-events:none}
+.input select{width:100%;padding:15px 46px 15px 16px;border-radius:14px;border:1px solid var(--border);color:#fff;font-size:16px;font-weight:600;cursor:pointer;transition:.18s;-webkit-appearance:none;appearance:none;
+  background:rgba(18,16,28,.75) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23C4B5FD' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 16px center/18px}
+.input select:hover{border-color:var(--border-strong)}
+.input select:focus{outline:none;border-color:var(--secondary);box-shadow:0 0 0 4px rgba(167,139,250,.2)}
+.input select.bad{border-color:var(--danger);box-shadow:0 0 0 4px rgba(255,122,144,.12)}
+.input select option{background:#1B1730;color:#fff}
 .hint{font-size:12.5px;color:var(--faint);margin:7px 0 0}
 .err-msg{font-size:12.5px;color:var(--danger);margin:6px 0 0}
-.options{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}
-.opt{position:relative}
-.field label.opt{display:block;margin:0;font-size:inherit;font-weight:inherit}
-.opt input{position:absolute;opacity:0;inset:0;cursor:pointer;margin:0}
-.opt span{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:12px 10px;border-radius:14px;border:1px solid var(--border);background:rgba(18,16,28,.75);font-weight:600;font-size:14px;text-align:center;transition:.18s;min-height:50px}
-.opt span small{font-weight:500;color:var(--faint);font-size:11px}
-.opt:hover span{border-color:var(--border-strong);transform:translateY(-1px)}
-.opt input:checked+span{background:linear-gradient(135deg,rgba(124,58,237,.6),rgba(167,139,250,.28));border-color:var(--secondary);box-shadow:var(--glow)}
-.opt input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
 .form-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:28px}
 .form-actions .btn.primary{flex:1;min-width:190px}
 .result{position:sticky;top:90px;min-height:430px;display:flex;flex-direction:column}
@@ -670,6 +730,24 @@ nav.menu a.active{background:rgba(124,58,237,.28);color:#fff}
 .res-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
 .res-actions .btn{flex:1;min-width:150px;padding:12px 16px;font-size:14px}
 
+/* model switch */
+.modelpick{display:flex;align-items:center;gap:12px 14px;flex-wrap:wrap;margin:0 0 22px;padding:12px 14px;border-radius:16px;background:rgba(124,58,237,.1);border:1px solid var(--border)}
+.modelpick .lbl{font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--accent);font-weight:700}
+.seg{display:inline-flex;padding:4px;border-radius:12px;background:rgba(18,16,28,.8);border:1px solid var(--border);gap:4px}
+.seg button{border:0;background:transparent;color:var(--muted);font-weight:700;font-size:14px;padding:9px 16px;border-radius:9px;cursor:pointer;transition:.18s}
+.seg button:hover{color:#fff;background:rgba(167,139,250,.14)}
+.seg button[aria-pressed="true"]{background:linear-gradient(135deg,var(--primary),var(--primary-2));color:#fff;box-shadow:0 8px 18px -10px rgba(124,58,237,1)}
+.modelpick .acc{font-size:13px;color:var(--muted);margin-left:auto}
+.modelpick .acc b{color:#fff}
+.vs{margin-top:14px;padding:12px 14px;border-radius:14px;border:1px solid var(--border);background:rgba(18,16,28,.5);font-size:13.5px;color:var(--muted)}
+.vs b{color:#fff}
+.vs.diff{border-color:rgba(245,194,107,.45);background:rgba(245,194,107,.08)}
+.acc-row{display:grid;grid-template-columns:150px 1fr 58px;gap:12px;align-items:center;font-size:14px}
+.acc-row i{display:block;height:12px;border-radius:99px;background:var(--surface-3);overflow:hidden;position:relative}
+.acc-row i b{display:block;height:100%;width:0;border-radius:99px;background:linear-gradient(90deg,var(--primary),var(--secondary));transition:width .9s cubic-bezier(.2,.8,.2,1)}
+.acc-row.base i b{background:linear-gradient(90deg,#6b6483,#8d86a6)}
+.acc-row em{font-style:normal;text-align:right;font-weight:700}
+.about-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
 /* history + about */
 .toolbar{display:flex;gap:12px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-bottom:14px}
 .toolbar h3{margin:0;font-family:var(--display);font-size:20px}.toolbar p{margin:4px 0 0;color:var(--faint);font-size:14px}
@@ -721,6 +799,7 @@ footer.foot{margin-top:64px;border-top:1px solid var(--border);background:linear
 @media (max-width:560px){
   .wrap{padding:0 16px}.hero{padding-top:34px}
   .fields{grid-template-columns:1fr}.pad{padding:20px}
+  .acc-row{grid-template-columns:96px 1fr 52px}.modelpick .acc{margin-left:0;width:100%}
   .cta .btn{flex:1}.brand small{display:none}
   .foot-grid{grid-template-columns:1fr}
 }
@@ -760,7 +839,6 @@ footer.foot{margin-top:64px;border-top:1px solid var(--border);background:linear
 
 <main>
 <div class="wrap">
-  <div class="banner err" id="modelBanner" role="alert" hidden><svg class="i"><use href="#i-warn"/></svg><div><b>The model is unavailable.</b><div id="modelBannerText"></div></div></div>
 
   <!-- HERO -->
   <section class="hero" id="home">
@@ -797,15 +875,15 @@ footer.foot{margin-top:64px;border-top:1px solid var(--border);background:linear
           <g fill="#A78BFA"><circle cx="114" cy="236" r="7"/><circle cx="150" cy="258" r="6"/><circle cx="176" cy="214" r="7"/><circle cx="140" cy="204" r="5"/><circle cx="214" cy="228" r="6"/><circle cx="196" cy="256" r="5"/><circle cx="262" cy="212" r="6"/></g>
           <g fill="#7C3AED" stroke="#fff" stroke-width="2"><circle cx="232" cy="144" r="7"/><circle cx="282" cy="150" r="8"/><circle cx="326" cy="132" r="7"/><circle cx="364" cy="150" r="6"/><circle cx="312" cy="170" r="6"/><circle cx="378" cy="128" r="7"/><circle cx="262" cy="124" r="5"/></g>
           <g class="float"><rect x="22" y="300" width="164" height="52" rx="16" fill="#241E3F" stroke="rgba(196,181,253,.4)"/><circle cx="48" cy="326" r="9" fill="#A78BFA"/><text x="66" y="322" font-size="10" fill="#D4D0E0" font-family="Inter,sans-serif" font-weight="600">INPUTS</text><text x="66" y="340" font-size="14" fill="#fff" font-family="Inter,sans-serif" font-weight="700">Validated</text></g>
-          <g class="float" style="animation-delay:-3s"><rect x="296" y="24" width="160" height="52" rx="16" fill="#241E3F" stroke="rgba(196,181,253,.4)"/><circle cx="322" cy="50" r="9" fill="#7C3AED"/><text x="340" y="46" font-size="10" fill="#D4D0E0" font-family="Inter,sans-serif" font-weight="600">MODEL</text><text x="340" y="64" font-size="14" fill="#fff" font-family="Inter,sans-serif" font-weight="700">SVC &middot; RBF</text></g>
+          <g class="float" style="animation-delay:-3s"><rect x="296" y="24" width="160" height="52" rx="16" fill="#241E3F" stroke="rgba(196,181,253,.4)"/><circle cx="322" cy="50" r="9" fill="#7C3AED"/><text x="340" y="46" font-size="10" fill="#D4D0E0" font-family="Inter,sans-serif" font-weight="600">MODEL</text><text id="artModel" x="340" y="64" font-size="14" fill="#fff" font-family="Inter,sans-serif" font-weight="700">Machine learning</text></g>
         </svg>
       </div>
     </div>
 
     <div class="strip">
       <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.5 3.2 7.6 8 9 4.8-1.4 8-4.5 8-9V6z"/><path d="m8.8 12.2 2.4 2.4 4.2-4.6"/></svg></div><div><h3>Reliable inputs</h3><p>Every field is checked on the page and again on the server before the model runs.</p></div></div>
-      <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div><div><h3>Instant inference</h3><p>Your saved model answers in milliseconds. It is only used, never retrained or changed.</p></div></div>
-      <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></div><div><h3>Transparent model</h3><p>See exactly what the model is, which inputs it uses and which ones actually move the result.</p></div></div>
+      <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg></div><div><h3>Two models, compared</h3><p>Switch between an improved model trained on your dataset and your original saved model, and see where they disagree.</p></div></div>
+      <div class="card fcard"><div class="pic"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg></div><div><h3>Honest accuracy</h3><p>Accuracy is tested on rows the model has not seen and shown next to a plain \"always guess yes\" baseline.</p></div></div>
     </div>
   </section>
 
@@ -817,6 +895,11 @@ footer.foot{margin-top:64px;border-top:1px solid var(--border);background:linear
         <div class="form-head">
           <div><h3>Input details</h3><p>All fields are required.</p></div>
           <button class="btn ghost sm" type="button" id="exampleBtn"><svg class="i" style="width:16px;height:16px"><use href="#i-layers"/></svg>Load example</button>
+        </div>
+        <div class="modelpick" id="modelPick" hidden>
+          <span class="lbl">Model</span>
+          <div class="seg" id="seg" role="group" aria-label="Choose model"></div>
+          <span class="acc" id="accChip"></span>
         </div>
         <div class="fields" id="fields"></div>
         <div class="form-actions">
@@ -855,13 +938,21 @@ footer.foot{margin-top:64px;border-top:1px solid var(--border);background:linear
 
   <!-- ABOUT -->
   <section class="sec" id="about">
-    <div class="sec-head"><span class="eyebrow">Model</span><h2>About the model</h2><p>Everything below is read directly from your saved model file.</p></div>
+    <div class="sec-head"><span class="eyebrow">Model</span><h2>About the models</h2><p>Computed from your dataset and your saved model each time the app starts.</p></div>
     <div class="about-grid">
+      <div class="card pad" style="grid-column:1/-1">
+        <h3>How accurate is it?</h3>
+        <p class="sub" id="accSub"></p>
+        <div class="bars" id="accBars"></div>
+      </div>
+      <div class="card pad" style="grid-column:1/-1">
+        <div class="about-head"><div><h3>Model details</h3><p class="sub" id="aboutDesc"></p></div><div class="seg" id="aboutSeg" role="group" aria-label="Choose model to inspect"></div></div>
+      </div>
       <div class="card pad"><h3>Overview</h3><p class="sub">Algorithm and settings.</p><div class="spec" id="spec"></div></div>
-      <div class="card pad"><h3>Input features</h3><p class="sub">Names and order exactly as trained.</p><div class="spec" id="featSpec"></div></div>
+      <div class="card pad"><h3>Input features</h3><p class="sub">Names and order exactly as the original model was trained.</p><div class="spec" id="featSpec"></div></div>
       <div class="card pad" style="grid-column:1/-1">
         <h3>Which inputs move the result?</h3>
-        <p class="sub">How far each input can shift the model's decision score across the range in its saved training rows, with the other inputs held at their median.</p>
+        <p class="sub">How far each input alone can shift the selected model's output across the range in the dataset, with the other inputs held at typical values.</p>
         <div class="bars" id="bars"></div>
       </div>
       <div class="card pad" style="grid-column:1/-1"><h3>Good to know</h3><ul class="notes" id="notes"></ul></div>
@@ -875,7 +966,7 @@ footer.foot{margin-top:64px;border-top:1px solid var(--border);background:linear
     <div class="foot-grid">
       <div>
         <a class="brand" href="#home"><span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M9 23V9l14 14V9"/></svg></span><span><b>NEXORA <span>AI</span></b></span></a>
-        <p>A machine learning prediction platform built with Flask and scikit-learn. Enter your inputs, get an instant prediction and keep a record of your session.</p>
+        <p>A machine learning platform built with Flask and scikit-learn. Predict laptop ownership, compare two models and keep a record of your session.</p>
       </div>
       <div><h4>Explore</h4><a class="l" href="#home">Home</a><a class="l" href="#predict">Predict</a><a class="l" href="#history">History</a><a class="l" href="#about">About model</a></div>
       <div><h4>Built with</h4><a class="l" href="https://flask.palletsprojects.com" target="_blank" rel="noopener">Flask</a><a class="l" href="https://scikit-learn.org" target="_blank" rel="noopener">scikit-learn</a><a class="l" href="https://render.com" target="_blank" rel="noopener">Render</a></div>
@@ -905,67 +996,84 @@ if ("IntersectionObserver" in window) {
 }
 $("#year").textContent = new Date().getFullYear();
 
-/* ---------- content derived from the model ---------- */
-function initContent() {
-  const A = CFG.about || {}, names = CFG.features.map(f => f.name);
-  $("#homeLead").textContent = CFG.modelReady
-    ? `Enter ${names.length} inputs (${names.join(", ")}) and a trained ${A.algorithm || "machine learning model"} returns a ${CFG.targetName.toLowerCase()} instantly, with a downloadable report for every result.`
-    : "The model could not be loaded. See the message above.";
-  const spec = [
-    ["Algorithm", A.algorithm], ["Kernel", A.kernel], ["Regularisation (C)", A.C],
-    ["Gamma", A.gamma != null ? A.gamma + (A.gamma_effective ? ` (effective ${A.gamma_effective})` : "") : null],
-    ["Training rows", A.training_rows],
-    ["Support vectors", A.support_vectors ? A.support_vectors.join(" + ") + " = " + A.support_vectors.reduce((a, b) => a + b, 0) : null],
-    ["Output classes", (A.classes || []).join(", ")], ["Probabilities", A.probability ? "Supported" : "Not supported by this model"],
-    ["Preprocessing", A.preprocessing], ["scikit-learn (running)", A.sklearn_runtime],
-  ].filter(r => r[1] !== null && r[1] !== undefined && r[1] !== "");
-  $("#spec").innerHTML = spec.map(r => `<div><span>${esc(r[0])}</span><b>${esc(r[1])}</b></div>`).join("");
-  $("#featSpec").innerHTML = CFG.features.map((f, i) => `<div><span>${i + 1}. ${esc(f.label)}</span><b>${f.type === "choice" ? f.options.map(o => esc(o.label)).join(" / ") : (f.train_min != null ? `number, saved rows ${f.train_min} to ${f.train_max}` : "number")}</b></div>`).join("");
-  $("#notes").innerHTML = (A.notes || []).map(n => `<li>${esc(n)}</li>`).join("");
-  const sens = A.sensitivity;
-  $("#bars").innerHTML = sens ? sens.map(s => `<div class="bar-row"><span>${esc(s.name)}</span><i><b data-w="${s.share}"></b></i><em>${s.share}%</em></div>`).join("") : '<p class="sub">Not available for this model.</p>';
-  if ("IntersectionObserver" in window) {
-    new IntersectionObserver((es, ob) => es.forEach(en => { if (en.isIntersecting) { $$("#bars b").forEach(b => b.style.width = b.dataset.w + "%"); ob.disconnect(); } }), { threshold: .2 }).observe($("#bars"));
-  } else $$("#bars b").forEach(b => b.style.width = b.dataset.w + "%");
-  if (!CFG.modelReady) { $("#modelBanner").hidden = false; $("#modelBannerText").textContent = CFG.modelError || ""; $("#predictBtn").disabled = true; }
+/* ---------- models ---------- */
+const MODEL_KEYS = Object.keys(CFG.models);
+let current = CFG.default, aboutKey = CFG.default;
+const pct = v => v > 0.995 ? ">99%" : v < 0.005 ? "<1%" : Math.round(v * 100) + "%";
+const shortAlgo = a => a === "Logistic Regression" ? "Logistic Reg." : a;
+
+function segHtml(active) { return MODEL_KEYS.map(k => `<button type="button" data-k="${k}" aria-pressed="${k === active}">${esc(CFG.models[k].label)}</button>`).join(""); }
+function updateAcc() {
+  const m = CFG.models[current];
+  $("#accChip").innerHTML = m.metrics ? `Tested accuracy <b>${pct(m.metrics.loo)}</b> &middot; guessing "${esc(CFG.classes[1].label)}" every time: ${pct(CFG.baseline)}` : "";
+  $("#artModel").textContent = shortAlgo(m.algorithm);
 }
+function pickModel(k) {
+  current = k; $("#seg").innerHTML = segHtml(k); updateAcc();
+  $("#resultBody").hidden = true; $("#empty").hidden = false;
+}
+
+function renderAbout() {
+  const m = CFG.models[aboutKey];
+  $("#aboutSeg").innerHTML = segHtml(aboutKey);
+  $("#aboutDesc").textContent = m.description;
+  $("#spec").innerHTML = m.spec.map(r => `<div><span>${esc(r[0])}</span><b>${esc(r[1])}</b></div>`).join("");
+  $("#bars").innerHTML = m.sensitivity ? m.sensitivity.map(s => `<div class="bar-row"><span>${esc(s.name)}</span><i><b style="width:${s.share}%"></b></i><em>${s.share}%</em></div>`).join("") : '<p class="sub">Not available for this model.</p>';
+}
+function initContent() {
+  const d = CFG.models[CFG.default], names = CFG.features.map(f => f.name);
+  $("#homeLead").textContent = `Enter ${names.length} details (${names.join(", ")}) and the model predicts ${CFG.targetName.toLowerCase()} instantly. It learns from the ${CFG.rows}-row Laptop Users dataset, and every result comes with a downloadable report.`;
+  $("#featSpec").innerHTML = CFG.features.map((f, i) => `<div><span>${i + 1}. ${esc(f.label)}</span><b>${f.type === "choice" ? f.options.map(o => esc(o.label)).join(" / ") : `number, dataset range ${f.train_min} to ${f.train_max}`}</b></div>`).join("");
+  $("#notes").innerHTML = (CFG.notes || []).concat(CFG.originalError ? ["Your original model could not be loaded here: " + CFG.originalError] : []).map(n => `<li>${esc(n)}</li>`).join("");
+
+  const rows = [{ name: `Always guess "${CFG.classes[1].label}"`, v: CFG.baseline, base: true }];
+  for (const k of MODEL_KEYS) if (CFG.models[k].metrics) rows.push({ name: CFG.models[k].label + " model", v: CFG.models[k].metrics.loo });
+  $("#accSub").textContent = `Each of the ${CFG.rows} people is predicted by a model that never saw them (leave-one-out testing). With so few rows these figures are rough, so treat a few points of difference as noise.`;
+  $("#accBars").innerHTML = rows.map(r => `<div class="acc-row ${r.base ? "base" : ""}"><span>${esc(r.name)}</span><i><b data-w="${(r.v * 100).toFixed(0)}"></b></i><em>${pct(r.v)}</em></div>`).join("");
+  const grow = () => $$("#accBars b").forEach(b => b.style.width = b.dataset.w + "%");
+  if ("IntersectionObserver" in window) new IntersectionObserver((es, ob) => es.forEach(en => { if (en.isIntersecting) { grow(); ob.disconnect(); } }), { threshold: .2 }).observe($("#accBars")); else grow();
+
+  if (MODEL_KEYS.length > 1) { $("#modelPick").hidden = false; $("#seg").innerHTML = segHtml(current); }
+  else $("#aboutSeg").hidden = true;
+  updateAcc(); renderAbout();
+}
+$("#seg").addEventListener("click", e => { const b = e.target.closest("button[data-k]"); if (b && b.dataset.k !== current) { pickModel(b.dataset.k); toast(CFG.models[current].label + " model selected"); } });
+$("#aboutSeg").addEventListener("click", e => { const b = e.target.closest("button[data-k]"); if (b) { aboutKey = b.dataset.k; renderAbout(); } });
 
 /* ---------- form ---------- */
 function buildForm() {
   $("#fields").innerHTML = CFG.features.map(f => {
     if (f.type === "choice") {
-      return `<div class="field wide" data-name="${f.name}"><div class="lbl" id="l-${f.name}">${esc(f.label)}</div>
-        <div class="options" role="radiogroup" aria-labelledby="l-${f.name}">${f.options.map(o => `
-          <label class="opt"><input type="radio" name="${f.name}" value="${o.value}" ${o.value === f.default ? "checked" : ""}><span>${esc(o.label)}${/^Code \d+$/.test(o.label) ? "" : `<small>code ${o.value}</small>`}</span></label>`).join("")}
-        </div><p class="hint">${esc(f.hint)}</p><p class="err-msg" data-err></p></div>`;
+      return `<div class="field" data-name="${f.name}"><label for="in-${f.name}">${esc(f.label)}</label>
+        <div class="input"><select id="in-${f.name}" name="${f.name}" required>${f.options.map(o => `<option value="${o.value}" ${o.value === f.default ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></div>
+        ${f.hint ? `<p class="hint">${esc(f.hint)}</p>` : ""}<p class="err-msg" data-err></p></div>`;
     }
-    return `<div class="field" data-name="${f.name}"><label for="in-${f.name}">${esc(f.label)}${f.train_min != null ? `<em>saved rows: ${f.train_min}–${f.train_max}</em>` : ""}</label>
+    return `<div class="field" data-name="${f.name}"><label for="in-${f.name}">${esc(f.label)}${f.train_min != null ? `<em>dataset: ${f.train_min}–${f.train_max}</em>` : ""}</label>
       <div class="input"><input id="in-${f.name}" name="${f.name}" type="number" inputmode="decimal" step="${f.step}" min="${f.min}" max="${f.max}" value="${f.default}" required>${f.unit ? `<span class="unit">${esc(f.unit)}</span>` : ""}</div>
       <p class="hint">${esc(f.hint)}</p><p class="err-msg" data-err></p></div>`;
   }).join("");
-  $$("#form input[type=number]").forEach(i => i.addEventListener("input", () => i.classList.remove("bad")));
+  $$("#form input, #form select").forEach(i => i.addEventListener(i.tagName === "SELECT" ? "change" : "input", () => i.classList.remove("bad")));
 }
 function readForm() {
   const v = {};
   for (const f of CFG.features) {
-    if (f.type === "choice") { const c = $(`input[name="${f.name}"]:checked`); v[f.name] = c ? Number(c.value) : null; }
+    if (f.type === "choice") { const raw = $(`#in-${f.name}`).value; v[f.name] = raw === "" ? null : Number(raw); }
     else { const raw = $(`#in-${f.name}`).value.trim(); v[f.name] = raw === "" ? null : Number(raw); }
   }
   return v;
 }
-function clearErrors() { $$("[data-err]").forEach(e => e.textContent = ""); $$("input.bad").forEach(i => i.classList.remove("bad")); $("#formError").hidden = true; }
+function clearErrors() { $$("[data-err]").forEach(e => e.textContent = ""); $$("input.bad, select.bad").forEach(i => i.classList.remove("bad")); $("#formError").hidden = true; }
 function showErrors(fields, message) {
   for (const [name, msg] of Object.entries(fields || {})) {
     const box = $(`.field[data-name="${name}"]`); if (!box) continue;
-    $("[data-err]", box).textContent = msg; const i = $("input[type=number]", box); if (i) i.classList.add("bad");
+    $("[data-err]", box).textContent = msg; const i = $("input, select", box); if (i) i.classList.add("bad");
   }
   if (message) { $("#formError").hidden = false; $("#formError").innerHTML = `${ico("warn")}<div>${esc(message)}</div>`; }
 }
 function resetForm() {
   clearErrors();
   for (const f of CFG.features) {
-    if (f.type === "choice") { const r = $(`input[name="${f.name}"][value="${f.default}"]`); if (r) r.checked = true; }
-    else $(`#in-${f.name}`).value = f.default;
+    $(`#in-${f.name}`).value = f.default;
   }
   $("#resultBody").hidden = true; $("#empty").hidden = false;
 }
@@ -973,7 +1081,7 @@ $("#resetBtn").addEventListener("click", () => { resetForm(); toast("Form reset"
 $("#exampleBtn").addEventListener("click", () => {
   clearErrors();
   for (const f of CFG.features) {
-    if (f.type === "choice") { const o = f.options[Math.floor(Math.random() * f.options.length)]; $(`input[name="${f.name}"][value="${o.value}"]`).checked = true; }
+    if (f.type === "choice") $(`#in-${f.name}`).value = f.options[Math.floor(Math.random() * f.options.length)].value;
     else if (f.train_min != null) $(`#in-${f.name}`).value = Math.round(f.train_min + Math.random() * (f.train_max - f.train_min));
   }
   toast("Example values loaded");
@@ -992,32 +1100,38 @@ $("#form").addEventListener("submit", async e => {
   const btn = $("#predictBtn"), label = $("span", btn);
   btn.disabled = true; label.textContent = "Predicting..."; btn.insertAdjacentHTML("afterbegin", '<span class="spin"></span>');
   try {
-    const r = await fetch("/api/predict", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values) });
+    const r = await fetch("/api/predict?model=" + encodeURIComponent(current), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values) });
     let d = {}; try { d = await r.json(); } catch (_) {}
     if (!r.ok) { showErrors(d.fields, d.error || `Request failed (${r.status}).`); return; }
     renderResult(d); loadHistory(); toast("Prediction complete");
     if (window.innerWidth <= 960) $("#result").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (_) {
     showErrors({}, "Could not reach the server. Check your connection and try again.");
-  } finally { $(".spin", btn)?.remove(); label.textContent = "Predict"; btn.disabled = !CFG.modelReady; }
+  } finally { $(".spin", btn)?.remove(); label.textContent = "Predict"; btn.disabled = false; }
 });
 
 function renderResult(d) {
   $("#empty").hidden = true;
   const body = $("#resultBody"); body.hidden = false;
-  const S = 1.5, pos = d.score === undefined ? 50 : Math.max(0, Math.min(100, (d.score + S) / (2 * S) * 100));
-  const c0 = CFG.classes[0] ? CFG.classes[0].label : "Class 0", c1 = CFG.classes[1] ? CFG.classes[1].label : "Class 1";
+  const hasP = d.probability !== undefined;
+  const c0 = CFG.classes[0].label, c1 = CFG.classes[1].label;
+  const S = 1.5, pos = hasP ? d.probability * 100 : (d.score === undefined ? 50 : Math.max(0, Math.min(100, (d.score + S) / (2 * S) * 100)));
+  const conf = hasP ? Math.max(d.probability, 1 - d.probability) : null;
+  const other = (d.others || [])[0];
+  const vs = other ? `<div class="vs ${other.prediction !== d.prediction ? "diff" : ""}">${other.prediction !== d.prediction
+    ? `<b>The models disagree.</b> The ${esc(other.label)} model predicts <b>${esc(other.result)}</b>.`
+    : `<b>Both models agree.</b> The ${esc(other.label)} model also predicts <b>${esc(other.result)}</b>.`}</div>` : "";
   body.innerHTML = `
-    <div class="res-top"><span class="res-label">${esc(CFG.targetName)}</span><span class="chip">#${d.id}</span></div>
+    <div class="res-top"><span class="res-label">${esc(CFG.targetName)}</span><span class="chip">#${d.id} &middot; ${esc(d.model_label)}</span></div>
     <div class="verdict ${d.prediction === 0 ? "c0" : ""}">
       <div class="meta">Predicted outcome</div>
       <div class="big">${esc(d.label)}</div>
-      <div class="meta">Predicted class ${d.prediction}</div>
+      <div class="meta">${hasP ? `Model confidence ${pct(conf)}` : `Predicted class ${d.prediction}`}</div>
     </div>
-    ${d.score !== undefined ? `<div class="meter"><div class="meter-bar"><div class="meter-knob" id="knob" style="left:50%"></div></div>
-      <div class="meter-ends"><span>${esc(c0)}</span><span><b>Decision score ${d.score.toFixed(3)}</b></span><span>${esc(c1)}</span></div>
-      <p class="note-box">The decision score shows which side of the model's boundary the inputs fall on, and how far. It is not a probability.</p></div>` : ""}
-    ${d.probabilities ? `<div class="proba">${d.probabilities.map(p => `<div><span>${esc(p.label)}</span><i><b style="width:${(p.value * 100).toFixed(1)}%"></b></i><span>${(p.value * 100).toFixed(1)}%</span></div>`).join("")}</div>` : ""}
+    <div class="meter"><div class="meter-bar"><div class="meter-knob" id="knob" style="left:50%"></div></div>
+      <div class="meter-ends"><span>${esc(c0)}</span><span><b>${hasP ? `Chance of "${esc(c1)}": ${pct(d.probability)}` : `Decision score ${d.score.toFixed(3)}`}</b></span><span>${esc(c1)}</span></div>
+      <p class="note-box">${hasP ? "This estimate comes from a model trained on only " + CFG.rows + " people (tested accuracy about " + pct(CFG.models[d.model].metrics.loo) + "), so read it as a rough guide, not a guarantee." : "The decision score shows which side of the model's boundary the inputs fall on, and how far. It is not a probability."}</p></div>
+    ${vs}
     ${d.warnings && d.warnings.length ? `<div class="warns">${d.warnings.map(w => `<p>${esc(w)}</p>`).join("")}</div>` : ""}
     <ul class="kv">${d.inputs.map(i => `<li><span>${esc(i.name)}</span><b>${esc(i.value)}</b></li>`).join("")}</ul>
     <div class="res-actions">
@@ -1034,10 +1148,11 @@ async function loadHistory() {
     const r = await fetch("/api/history"); const d = await r.json(); const rows = d.history || [];
     $("#histEmpty").hidden = rows.length > 0; $(".table-wrap").hidden = rows.length === 0;
     $("#csvBtn").hidden = rows.length === 0; $("#clearBtn").hidden = rows.length === 0;
-    $("#histHead").innerHTML = rows.length ? `<tr><th>#</th><th>Time</th>${CFG.features.map(f => `<th>${esc(f.label)}</th>`).join("")}<th>Result</th>${rows[0].score != null ? "<th>Score</th>" : ""}<th>Report</th></tr>` : "";
+    const out = e => e.probability != null ? pct(e.probability) + " yes" : (e.score != null ? e.score.toFixed(3) : "-");
+    $("#histHead").innerHTML = rows.length ? `<tr><th>#</th><th>Time</th>${CFG.features.map(f => `<th>${esc(f.label)}</th>`).join("")}<th>Result</th><th>Model</th><th>Output</th><th>Report</th></tr>` : "";
     $("#histBody").innerHTML = rows.map(e => `<tr><td>${e.id}</td><td>${esc(new Date(e.time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</td>
       ${e.inputs.map(i => `<td>${esc(i.value)}</td>`).join("")}
-      <td><span class="tag ${e.prediction === 0 ? "c0" : ""}">${esc(e.label)}</span></td>${e.score != null ? `<td>${e.score.toFixed(3)}</td>` : ""}
+      <td><span class="tag ${e.prediction === 0 ? "c0" : ""}">${esc(e.label)}</span></td><td>${esc(e.model)}</td><td>${out(e)}</td>
       <td><a class="icon-link" href="/report/${e.id}" download>${ico("down")}Report</a></td></tr>`).join("");
   } catch (_) { /* history is optional */ }
 }
